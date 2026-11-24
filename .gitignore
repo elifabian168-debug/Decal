@@ -1,0 +1,9 @@
+# Built apps and test output
+build/
+.build/
+.swiftpm/
+*.xcodeproj/xcuserdata/
+DerivedData/
+
+# macOS
+.DS_Store
