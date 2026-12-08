@@ -89,8 +89,6 @@ final class WidgetStore: ObservableObject {
     @Published var wallpaperProblem: String?
     /// The layout whose name and wallpaper the Studio is showing for editing, if any.
     @Published var editingLayout: UUID?
-    /// The ordinary desktop showing, as Decal last saw it arrive (nil until known).
-    @Published private(set) var currentDesktop: DesktopID?
     /// Follows desktop changes. Started by the app.
     private(set) lazy var desktops = DesktopTracker(store: self)
     /// Keeps Decal's screen saver told what's playing, while it shows.
@@ -159,9 +157,6 @@ final class WidgetStore: ObservableObject {
     /// Edits to the same thing that follow each other this closely (a slider drag, a burst of typing)
     /// count as one undo step.
     var mergeWindow: TimeInterval = 1
-
-    /// The one widget selected, if exactly one is.
-    var selectedID: UUID? { selection.count == 1 ? selection.first : nil }
 
     /// `folder` is where everything is kept; by default Decal's folder in Application Support
     /// (or DECAL_DATA_DIR, which lets tests run against a throwaway folder instead of the real widgets).
@@ -331,7 +326,7 @@ final class WidgetStore: ObservableObject {
         for backup in backupFiles() {
             guard let data = try? Data(contentsOf: backup) else { continue }
             if let saved = try? JSONDecoder().decode(LibraryFile.self, from: data) {
-                used.formUnion(saved.layouts.flatMap { layout in layout.widgets.flatMap { $0.files } + [layout.wallpaper?.file].compactMap { $0 } })
+                used.formUnion(saved.layouts.flatMap { $0.files })
             } else if let list = try? JSONDecoder().decode([Widget].self, from: data) {
                 used.formUnion(list.flatMap { $0.files }) // a backup from before layouts
             }
@@ -418,12 +413,16 @@ final class WidgetStore: ObservableObject {
 
     /// Forgets the undo history (and deletes the pictures only it still needed).
     func clearHistory() {
+        forgetSteps()
+        refreshTitles()
+        removeUnusedFiles()
+    }
+
+    private func forgetSteps() {
         undoStack.removeAll()
         redoStack.removeAll()
         lastMerge = nil
         openStep = nil
-        refreshTitles()
-        removeUnusedFiles()
     }
 
     private func refreshTitles() {
@@ -436,12 +435,7 @@ final class WidgetStore: ObservableObject {
     /// Every picture file the layouts use: their widgets' pictures (and the photos cut-outs came from),
     /// and their wallpapers.
     private func allLayoutFiles() -> Set<String> {
-        var used = Set(widgets.flatMap { $0.files })
-        for layout in layouts {
-            if layout.id != activeLayoutID { used.formUnion(layout.widgets.flatMap { $0.files }) }
-            if let file = layout.wallpaper?.file { used.insert(file) }
-        }
-        return used
+        Set(currentLayouts.flatMap { $0.files })
     }
 
     /// Deletes Decal's copy of any picture that no layout uses and no undo step could bring back.
@@ -860,11 +854,7 @@ final class WidgetStore: ObservableObject {
 
     /// The usable area of the screen showing most of `rect`.
     static func visibleFrame(around rect: CGRect) -> CGRect {
-        func shared(_ screen: NSScreen) -> CGFloat {
-            let overlap = screen.frame.intersection(rect)
-            return overlap.isNull ? 0 : overlap.width * overlap.height
-        }
-        let screen = NSScreen.screens.max { shared($0) < shared($1) } ?? NSScreen.main
+        let screen = NSScreen.screens.mostOverlapping(rect) { $0.frame } ?? NSScreen.main
         return screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
     }
 
@@ -934,10 +924,7 @@ final class WidgetStore: ObservableObject {
         if activeLayout.showOn == .allDesktops { lastGeneralLayoutID = activeLayoutID }
         keepWallpaperChangedOutside()
         layouts = currentLayouts // file the widgets on screen away with their layout
-        undoStack.removeAll()
-        redoStack.removeAll()
-        lastMerge = nil
-        openStep = nil
+        forgetSteps()
         selection = []
         activeLayoutID = id
         widgets = target.widgets
@@ -985,54 +972,41 @@ final class WidgetStore: ObservableObject {
         layouts[index].name = trimmed
     }
 
-    /// Deletes a layout, its widgets and Decal's copies of their pictures. The last layout can't go.
     // MARK: Desktops
 
-    /// Shows a layout on every desktop, or only on one. A desktop has at most one layout of its own.
+    /// Shows a layout on every desktop, or only on one. (Which desktop, and that each has at most one layout of
+    /// its own, is kept by `desktops`: see `showOnlyOnDesktopShowing`.)
     func setShowOn(_ place: ShowOn, for id: UUID) {
         guard let index = layouts.firstIndex(where: { $0.id == id }) else { return }
-        if case .oneDesktop(let desktop?) = place {
-            for other in layouts.indices where other != index && layouts[other].showOn == .oneDesktop(desktop) {
-                layouts[other].showOn = .allDesktops
-            }
-        }
         if place == .allDesktops { desktops.markers.forget(id) }
         if layouts[index].showOn != place { layouts[index].showOn = place }
     }
 
-    /// "Only this desktop": ties a layout to the desktop showing on `screen`, and puts it on. Returns what to tell
-    /// the user if that can't be done.
+    /// "Only this desktop": ties a layout to the desktop showing (on the screen that decides), and puts it on.
+    /// Returns what to tell the user if that can't be done.
     func showOnlyOnDesktopShowing(_ id: UUID, screen: NSScreen?) -> String? {
-        switch desktops.place(on: screen) {
-        case .fullScreen:
+        if desktops.fullScreenAppShowing() {
             return "A full-screen app is showing here. Switch to an ordinary desktop, then choose Only This Desktop."
-        case .desktop(let desktop):
-            setShowOn(.oneDesktop(desktop), for: id)
-            currentDesktop = desktop
-        case .unknown:
-            // The Dock's list can't be read: remember it by this session's mark, and ask after a restart.
-            setShowOn(.oneDesktop(nil), for: id)
-            desktops.markers.mark(layout: id)
         }
+        guard desktops.claim(id) else { return DesktopTracker.dockAssignmentAdvice }
+        setShowOn(.oneDesktop, for: id)
         switchToLayout(id)
         return nil
     }
 
-    /// "Desktop 2" for a layout shown only on one desktop; nil for one shown on all desktops.
+    /// "one desktop" for a layout shown only on one desktop; nil for one shown on all desktops.
     func desktopLabel(for layout: Layout) -> String? {
-        guard case .oneDesktop(let desktop) = layout.showOn else { return nil }
-        guard let desktop = desktop else { return "one desktop" }
-        return desktops.label(for: desktop) ?? "a desktop on another display"
+        layout.showOn == .oneDesktop ? "one desktop" : nil
     }
 
-    /// Arriving on a desktop (macOS announced the change): its own layout goes on, or else the layout for all
-    /// desktops, whose wallpaper is then put on this desktop too (macOS keeps a wallpaper per desktop).
-    func arrived(at desktop: DesktopID, reapplyWallpaper: Bool = true) {
-        currentDesktop = desktop
-        arrived(ownLayout: layouts.first { $0.showOn == .oneDesktop(desktop) }?.id, reapplyWallpaper: reapplyWallpaper)
+    /// The path of a layout's wallpaper picture, to recognize its desktop by (nil without a picture of its own).
+    func wallpaperPath(of layout: Layout) -> String? {
+        guard let wallpaper = layout.wallpaper, !wallpaper.systemOnly else { return nil }
+        return wallpaperURL(wallpaper)?.standardizedFileURL.path
     }
 
-    /// The same, when the desktop's own layout (if any) is already known.
+    /// Arriving on a desktop: its own layout goes on, or else the layout for all desktops, whose wallpaper is then
+    /// put on this desktop too (macOS keeps a wallpaper per desktop).
     func arrived(ownLayout: UUID?, reapplyWallpaper: Bool = true) {
         // A different wallpaper here is this desktop's own, not one just chosen in System Settings.
         lastSeenWallpaper = wallpaperSignature()
@@ -1046,7 +1020,8 @@ final class WidgetStore: ObservableObject {
         if reapplyWallpaper { reapplyActiveWallpaper() }
     }
 
-    private func generalLayoutID() -> UUID? {
+    /// The layout for all desktops that goes on a desktop without a layout of its own.
+    func generalLayoutID() -> UUID? {
         if let last = lastGeneralLayoutID, layouts.contains(where: { $0.id == last && $0.showOn == .allDesktops }) { return last }
         return layouts.first { $0.showOn == .allDesktops }?.id
     }
@@ -1059,31 +1034,13 @@ final class WidgetStore: ObservableObject {
         applyWallpaper(wallpaper)
     }
 
-    /// A layout whose desktop has been deleted shows on all desktops again. Desktops of a display that isn't
-    /// connected right now are kept, as they come back with it.
-    func forgetDeletedDesktops(_ snapshot: DesktopSnapshot) {
-        for index in layouts.indices {
-            guard case .oneDesktop(let desktop?) = layouts[index].showOn,
-                  let display = snapshot.display(desktop.display),
-                  !display.desktops.contains(desktop.uuid) else { continue }
-            layouts[index].showOn = .allDesktops
-        }
-    }
-
+    /// Deletes a layout, its widgets and Decal's copies of their pictures. The last layout can't go.
     func deleteLayout(_ id: UUID) {
         guard layouts.count > 1, let index = layouts.firstIndex(where: { $0.id == id }) else { return }
         if id == activeLayoutID { switchToLayout(layouts[index == 0 ? 1 : index - 1].id) }
         layouts.removeAll { $0.id == id }
         desktops.markers.forget(id)
         removeUnusedFiles()
-    }
-
-    func moveLayout(_ id: UUID, by offset: Int) {
-        guard let index = layouts.firstIndex(where: { $0.id == id }) else { return }
-        let target = min(max(index + offset, 0), layouts.count - 1)
-        guard target != index else { return }
-        let layout = layouts.remove(at: index)
-        layouts.insert(layout, at: target)
     }
 
     // MARK: Wallpapers
@@ -1351,9 +1308,6 @@ final class WidgetStore: ObservableObject {
             }
         }
     }
-
-    /// The old name, from before widgets went back to their own display.
-    func clampToScreens() { fitToScreens() }
 
     private func rememberScreens(_ screens: [KnownScreen]) {
         var list = screens

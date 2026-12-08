@@ -13,12 +13,6 @@ let fm = FileManager.default
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 
-var failures = 0
-func check(_ ok: Bool, _ what: String) {
-    print(ok ? "PASS" : "FAIL", what)
-    if !ok { failures += 1 }
-}
-func pump(_ seconds: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
 func waitFor(_ timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
     let end = Date().addingTimeInterval(timeout)
     while Date() < end { if condition() { return true }; pump(0.05) }
@@ -156,6 +150,16 @@ final class FakeTransport: HTTPTransport {
         return (body, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!)
     }
 }
+/// The Spotify sign-in, kept in memory instead of the keychain.
+final class MemoryVault: TokenVault {
+    var data: Data?
+    func load() -> Data? { data }
+    func save(_ data: Data) -> Bool {
+        self.data = data
+        return true
+    }
+    func delete() { data = nil }
+}
 let fakeNet = FakeTransport()
 let spotifyVault = MemoryVault()
 WidgetStore.makeTransport = { fakeNet }
@@ -171,6 +175,12 @@ guard let dataDir = ProcessInfo.processInfo.environment["DECAL_DATA_DIR"],
     exit(2)
 }
 let manager = WidgetWindowManager(store: store)
+// The test plays the screens' sleep and lock itself; the Mac's own display dozing off mid-run mustn't pause it.
+store.nowPlaying.stopFollowingScreens()
+// Arranging hides other apps; here a stand-in records it instead (the self-test never hides your apps).
+var desktopClears = 0, desktopRestores = 0
+manager.clearDesktop = { desktopClears += 1; return ClearedDesktop(hidden: [], front: nil) }
+manager.restoreDesktop = { _ in desktopRestores += 1 }
 var studioRequests: [UUID?] = []
 manager.onOpenStudio = { studioRequests.append($0) }
 
@@ -374,7 +384,6 @@ store.selection = [m1]
 click(onCanvas(model(m2).box.center), in: canvasWindow, flags: .shift)
 check(store.selection == [m1, m2], "Shift-click adds a widget to the selection")
 let b1 = model(m1).frame, b2 = model(m2).frame
-var groupBox: CGRect?
 drag(canvasWindow, from: onCanvas(model(m1).box.center),
      to: onCanvas(CGPoint(x: model(m1).box.center.x + 40, y: model(m1).box.center.y + 25)), flags: .command)
 check(model(m1).frame == b1.offsetBy(dx: 40, dy: 25) && model(m2).frame == b2.offsetBy(dx: 40, dy: 25)
@@ -472,6 +481,8 @@ store.isArranging = true
 pump(0.3)
 check(!store.isHidden && store.isArranging, "arranging shows hidden widgets again")
 store.isArranging = false
+pump(0.2)
+check(desktopClears >= 1 && desktopRestores == desktopClears, "arranging hides other apps so the widgets are seen on the bare desktop, and brings them back when done")
 pump(0.3)
 check(panel(id) != nil, "after arranging, they stay on the desktop")
 
@@ -500,7 +511,7 @@ check(migrated.layouts[0].wallpaper?.path == wallpaperA.path && exists(legacyFol
       "it is paired with the wallpaper showing, saved the new way, and the old file is kept with the backups")
 check(WidgetStore(folder: legacyFolder).widgets.map { $0.id } == migrated.widgets.map { $0.id }, "the moved list loads the same next time")
 store.update(id) { $0.x = 99_999 }
-store.clampToScreens()
+store.fitToScreens()
 check(NSScreen.screens.contains { $0.frame.intersects(model(id).frame) }, "a widget stranded off-screen is brought back")
 // A second display, made up: unplugging it and plugging it back in
 let realScreens = WidgetStore.currentScreens
@@ -1220,60 +1231,41 @@ if blackPicture != nil, let blackChoice = blackChoice, let aerialChoice = aerial
     print("SKIP colors from System Settings (Apple's Solid Colors pictures aren't on this Mac)")
 }
 
-// Layouts per desktop, with a pretend Dock list of desktops
-let formOnThisMac: [String: Any] = ["Management Data": ["Monitors": [
-    ["Display Identifier": "Main",
-     "Current Space": ["ManagedSpaceID": 1, "id64": 1, "type": 0, "uuid": ""] as [String: Any],
-     "Spaces": [["ManagedSpaceID": 1, "id64": 1, "type": 0, "uuid": ""],
-                ["ManagedSpaceID": 5, "id64": 5, "type": 0, "uuid": "48C41414-3FE9-41F1-A1B5-8C5402BBDBA4"]] as [[String: Any]]] as [String: Any],
-    ["Display Identifier": "4B8CFFD8-A097-4012-85D4-8327DA0C412A",
-     "Collapsed Space": ["ManagedSpaceID": 250, "id64": 250, "type": 0, "uuid": "1BE672F9-AE27-4E10-9119-32C37104E946"] as [String: Any]] as [String: Any],
-] as [[String: Any]]] as [String: Any]]
-let listHere = DesktopList.parse(formOnThisMac)
-check(listHere?.displays.count == 1 && listHere?.displays.first?.id == "Main" && listHere?.displays.first?.current == ""
-      && listHere?.displays.first?.desktops == ["", "48C41414-3FE9-41F1-A1B5-8C5402BBDBA4"],
-      "the Dock's list is read in the form found on this Mac (a display that isn't connected is left out)")
-let fullScreenForm: [String: Any] = ["Management Data": ["Monitors": [
-    ["Display Identifier": "Main", "Current Space": ["type": 4, "uuid": "FS"] as [String: Any],
-     "Spaces": [["type": 0, "uuid": ""], ["type": 4, "uuid": "FS"]] as [[String: Any]]] as [String: Any],
-] as [[String: Any]]] as [String: Any]]
-let listFullScreen = DesktopList.parse(fullScreenForm)
-check(listFullScreen?.displays.first?.current == nil && listFullScreen?.displays.first?.currentIsFullScreen == true
-      && listFullScreen?.displays.first?.desktops == [""], "a full-screen app's space is not counted as a desktop")
-check(DesktopList.parse(["Something": "else"]) == nil, "a list in any other form counts as unreadable")
-
+// Layouts per desktop. The self-test plays macOS: each desktop mark sits on a pretend desktop, and a swipe
+// changes which desktop is showing (so which marks macOS would say are on it).
 let tracker = store.desktops
-var dockList: DesktopSnapshot? = DesktopSnapshot(displays: [
-    .init(id: "Main", desktops: ["", "D2", "D3"], current: "", currentIsFullScreen: false),
-    .init(id: "EXT", desktops: ["E1", "E2"], current: "E1", currentIsFullScreen: false),
-])
-var dockReadsLate = 0 // how many looks still see the list as it was before a change
-var dockBefore: DesktopSnapshot?
-tracker.read = {
-    if dockReadsLate > 0 {
-        dockReadsLate -= 1
-        return dockBefore
-    }
-    return dockList
-}
-tracker.retryDelays = [0.05, 0.05, 0.05, 0.05, 0.05]
-var pointerOn = "Main"
-tracker.pointerDisplay = { _ in pointerOn }
+var currentDesk = "D1"
+var markDesk: [Int: String] = [:] // the pretend desktop each mark was put on
 var desktopWallpapers: [String: URL] = [:] // macOS keeps a wallpaper per desktop
-var showingDesktop = "Main/"
-/// Moves to a desktop, as the Dock would, and announces it.
-func goTo(_ display: String, _ uuid: String?, fullScreen: Bool = false, late: Int = 0) {
-    guard var list = dockList, let index = list.displays.firstIndex(where: { $0.id == display }) else { return }
-    desktopWallpapers[showingDesktop] = pretendWallpaper
-    showingDesktop = display + "/" + (uuid ?? "full screen")
-    pretendWallpaper = desktopWallpapers[showingDesktop] ?? wallpaperC // a desktop not visited yet has a wallpaper of its own
-    dockBefore = dockList
-    dockReadsLate = late
-    list.displays[index].current = uuid
-    list.displays[index].currentIsFullScreen = fullScreen
-    dockList = list
-    tracker.desktopChanged()
-    pump(0.5)
+var questions = 0
+var answer: UUID?
+/// The desktop Decal is assigned to in the Dock, if any: macOS puts every new window of Decal's there.
+var assignedDesk: String?
+func playMacOS(_ desktops: DesktopTracker, marks: @escaping () -> [Int: String], put: @escaping (Int) -> Void) {
+    desktops.landingTime = 0 // the pretend macOS shows a new window at once
+    desktops.assignedInDock = { assignedDesk != nil }
+    desktops.markers.makeWindow = { _ in nil }
+    desktops.markers.onCreate = { put($0.id) }
+    desktops.markers.isShowing = { marks()[$0.id] == currentDesk }
+    desktops.fullScreenAppShowing = { currentDesk.hasPrefix("FS") }
+    desktops.screenKey = { "Main" }
+    desktops.ask = { choices in
+        questions += 1
+        return choices.contains { $0.id == answer } ? answer : nil
+    }
+}
+playMacOS(tracker, marks: { markDesk }, put: { markDesk[$0] = assignedDesk ?? currentDesk })
+/// A three-finger swipe to another desktop, looked at by `desktops`.
+func swipe(to desk: String, _ desktops: DesktopTracker? = nil) {
+    desktopWallpapers[currentDesk] = pretendWallpaper
+    currentDesk = desk
+    pretendWallpaper = desktopWallpapers[desk] ?? wallpaperC // a desktop not visited yet has a wallpaper of its own
+    (desktops ?? tracker).check()
+    pump(0.3)
+}
+func showing(_ wallpaper: Wallpaper?) -> Bool {
+    guard let shown = pretendWallpaper, let wallpaper = wallpaper, let url = store.wallpaperURL(wallpaper) else { return false }
+    return shown.standardizedFileURL.path == url.standardizedFileURL.path
 }
 tracker.start(observing: false)
 let everywhere = store.activeLayoutID
@@ -1283,94 +1275,102 @@ let study = store.addLayout(named: "Study").id
 store.setWallpaper(fileAt: wallpaperB, for: study)
 let studyWallpaper = store.layouts.first { $0.id == study }?.wallpaper
 check(store.layouts.allSatisfy { $0.showOn == .allDesktops }, "layouts show on all desktops unless told otherwise")
-goTo("Main", "D2")
-check(store.showOnlyOnDesktopShowing(study, screen: NSScreen.screens.first) == nil
-      && store.layouts.first { $0.id == study }?.showOn == .oneDesktop(DesktopID(display: "Main", uuid: "D2")),
-      "Only This Desktop ties the layout to the desktop showing, by the ID the Dock keeps for it")
-check(store.desktopLabel(for: store.layouts.first { $0.id == study }!) == "Desktop 2 on the first display",
-      "it is named by its place: \(store.desktopLabel(for: store.layouts.first { $0.id == study }!) ?? "nothing")")
-goTo("Main", "")
-check(store.activeLayoutID == everywhere && pretendWallpaper.flatMap { store.wallpaperURL(everywhereWallpaper!)?.path == $0.path } == true,
+store.switchToLayout(everywhere)
+swipe(to: "D2")
+check(store.activeLayoutID == everywhere && showing(everywhereWallpaper),
+      "swiping to another desktop puts the all-desktops layout's wallpaper there too")
+check(store.showOnlyOnDesktopShowing(study, screen: nil) == nil && store.layouts.first { $0.id == study }!.showOn == .oneDesktop
+      && store.activeLayoutID == study && store.desktopLabel(for: store.layouts.first { $0.id == study }!) == "one desktop",
+      "Only This Desktop ties the layout to the desktop showing, and puts it on")
+swipe(to: "D1")
+check(store.activeLayoutID == everywhere && showing(everywhereWallpaper),
       "a desktop without a layout of its own gets the layout for all desktops, and its wallpaper")
-goTo("Main", "D2")
-check(store.activeLayoutID == study && pretendWallpaper.flatMap { store.wallpaperURL(studyWallpaper!)?.path == $0.path } == true,
-      "going to Desktop 2 puts on its own layout and wallpaper")
-goTo("Main", "D3")
-check(store.activeLayoutID == everywhere && pretendWallpaper.flatMap { store.wallpaperURL(everywhereWallpaper!)?.path == $0.path } == true,
-      "arriving on another desktop with its own wallpaper, the all-desktops layout's wallpaper is put on it too")
+swipe(to: "D2")
+check(store.activeLayoutID == study && showing(studyWallpaper), "going back to that desktop puts its own layout and wallpaper on")
+swipe(to: "D3")
+check(store.activeLayoutID == everywhere && showing(everywhereWallpaper), "a desktop not seen before gets the layout for all desktops and its wallpaper")
 let writesThen = wallpaperWrites.count
-goTo("Main", "")
+swipe(to: "D1")
 check(store.activeLayoutID == everywhere && wallpaperWrites.count == writesThen, "a desktop that already has that wallpaper isn't set again")
 check(store.layouts.first { $0.id == everywhere }?.wallpaper == everywhereWallpaper
       && store.layouts.first { $0.id == study }?.wallpaper == studyWallpaper,
       "each desktop's own wallpaper is never mistaken for one chosen in System Settings")
-goTo("Main", nil, fullScreen: true)
-check(store.activeLayoutID == everywhere && wallpaperWrites.count == writesThen, "a full-screen app is ignored: nothing changes")
-goTo("Main", "D2")
-check(store.activeLayoutID == study, "coming back from a full-screen app to Desktop 2 puts its layout on")
-goTo("Main", "D3", late: 2)
-check(store.activeLayoutID == everywhere, "when the Dock updates its list a moment late, Decal looks again until it has")
-// Separate desktops per display
+swipe(to: "FS1")
+check(store.activeLayoutID == everywhere && wallpaperWrites.count == writesThen && !markDesk.values.contains("FS1"),
+      "a full-screen app is ignored: nothing changes, and it isn't marked as a desktop")
+swipe(to: "D2")
+check(store.activeLayoutID == study, "coming back from a full-screen app to that desktop puts its layout on")
+// What went wrong on macOS 27: a layout set to All desktops while showing goes onto the other desktops as you swipe.
+store.setShowOn(.allDesktops, for: study)
+swipe(to: "D1")
+check(store.activeLayoutID == study && showing(studyWallpaper),
+      "after choosing All desktops, swiping to another desktop puts that layout's wallpaper there")
+swipe(to: "D3")
+check(store.activeLayoutID == study && showing(studyWallpaper), "and on every other desktop too")
+// One layout per desktop
+swipe(to: "D2")
+_ = store.showOnlyOnDesktopShowing(study, screen: nil)
 let side = store.addLayout(named: "Side").id
-store.setShowOn(.oneDesktop(DesktopID(display: "EXT", uuid: "E2")), for: side)
-store.switchToLayout(everywhere)
-pointerOn = "EXT"
-goTo("EXT", "E2")
-check(store.activeLayoutID == side, "with separate desktops per display, the other display's desktop gets its own layout")
-goTo("EXT", "E1")
-check(store.activeLayoutID == everywhere, "and its other desktops get the layout for all desktops")
-pointerOn = "Main"
-store.setShowOn(.oneDesktop(DesktopID(display: "Main", uuid: "D2")), for: side)
-check(store.layouts.first { $0.id == side }?.showOn == .oneDesktop(DesktopID(display: "Main", uuid: "D2"))
-      && store.layouts.first { $0.id == study }?.showOn == .allDesktops, "a desktop has one layout of its own at most")
-store.setShowOn(.oneDesktop(DesktopID(display: "Main", uuid: "D2")), for: study)
-store.setShowOn(.oneDesktop(DesktopID(display: "EXT", uuid: "E2")), for: side)
-store.saveNow()
-check(WidgetStore().layouts.first { $0.id == side }?.showOn == .oneDesktop(DesktopID(display: "EXT", uuid: "E2")),
-      "which desktop a layout belongs to is saved")
-dockList?.displays[0].desktops = ["", "D3"] // Desktop 2 deleted
-dockList?.displays.removeAll { $0.id == "EXT" } // the other display unplugged
-goTo("Main", "")
-check(store.layouts.first { $0.id == study }?.showOn == .allDesktops, "a deleted desktop's layout goes back to showing on all desktops")
-check(store.layouts.first { $0.id == side }?.showOn == .oneDesktop(DesktopID(display: "EXT", uuid: "E2")),
-      "a desktop on a display that is only unplugged keeps its layout")
-// When the Dock's list can't be read: ask once per desktop, recognize it for the rest of the session
-dockList = nil
-var markShowing: Int?
-var questions = 0
-var answer: UUID? = study
-tracker.markers.markShowing = { markShowing }
-tracker.ask = { choices in
-    questions += 1
-    return choices.contains { $0.id == answer } ? answer : nil
-}
-tracker.fullScreenAppShowing = { false }
-store.setShowOn(.oneDesktop(nil), for: study)
-store.switchToLayout(everywhere)
-tracker.desktopChanged()
-pump(0.2)
-check(questions == 1 && store.activeLayoutID == study, "without the list, a desktop not seen since the restart is asked about once")
-markShowing = 0 // back on that desktop, which now has a mark
-store.switchToLayout(everywhere)
-tracker.desktopChanged()
-pump(0.2)
-check(questions == 1 && store.activeLayoutID == study, "and recognized after that, without asking again")
-markShowing = nil
+_ = store.showOnlyOnDesktopShowing(side, screen: nil)
+check(store.layouts.first { $0.id == study }?.showOn == .allDesktops && store.layouts.first { $0.id == side }!.showOn == .oneDesktop
+      && store.activeLayoutID == side, "a desktop has one layout of its own at most: choosing another moves the first to all desktops")
+// A deleted desktop: macOS moves its windows, and so its mark, to the desktop beside it.
+for (mark, desk) in markDesk where desk == "D2" { markDesk[mark] = "D1" }
+swipe(to: "D1")
+check(store.layouts.first { $0.id == side }?.showOn == .allDesktops && tracker.markers.showing(on: "Main").count == 1,
+      "a deleted desktop's layout goes back to showing on all desktops")
+// After a restart there are no marks: a desktop is recognized by its wallpaper (Decal put it there).
+let wallpaperD = makeWallpaper("wallpaper-d.png", green: 0.15)
+store.setWallpaper(fileAt: wallpaperD, for: side)
+swipe(to: "D4")
+_ = store.showOnlyOnDesktopShowing(side, screen: nil)
+check(showing(store.layouts.first { $0.id == side }?.wallpaper), "(its layout's wallpaper is on that desktop)")
+let olderShowOn = Data(#"{"kind": "oneDesktop", "desktop": {"display": "Main", "uuid": ""}}"#.utf8)
+check((try? JSONDecoder().decode(ShowOn.self, from: olderShowOn)) == .oneDesktop
+      && String(data: (try? JSONEncoder().encode(ShowOn.oneDesktop)) ?? Data(), encoding: .utf8) == #"{"kind":"oneDesktop"}"#,
+      "a layout saved by an older Decal (naming its desktop the Dock's way) still loads as shown on one desktop")
+let plain = store.addLayout(named: "Plain").id
+store.leaveWallpaperAlone(for: plain)
+store.setShowOn(.oneDesktop, for: plain) // set up in an earlier session: its desktop isn't marked now
+swipe(to: "D1") // (desktop 4 keeps the Side layout's wallpaper)
+var restartMarks: [Int: String] = [:]
+let restarted = DesktopTracker(store: store)
+playMacOS(restarted, marks: { restartMarks }, put: { restartMarks[$0] = assignedDesk ?? currentDesk })
+let askedBefore = questions
 answer = nil
-tracker.desktopChanged()
-pump(0.2)
-check(questions == 2 && store.activeLayoutID == everywhere, "another new desktop is asked about too; \"none\" gives it the layout for all desktops")
-let afterRestart = DesktopTracker(store: store)
-afterRestart.read = { nil }
-afterRestart.fullScreenAppShowing = { false }
-afterRestart.markers.markShowing = { nil }
-var askedAfterRestart = false
-afterRestart.ask = { _ in
-    askedAfterRestart = true
-    return nil
-}
-afterRestart.desktopChanged()
-check(askedAfterRestart, "after a restart, each desktop is asked about once again")
+swipe(to: "D4", restarted)
+check(store.activeLayoutID == side && questions == askedBefore,
+      "after a restart, a desktop is recognized by its layout's wallpaper, without asking")
+answer = plain
+swipe(to: "D5", restarted)
+check(store.activeLayoutID == plain && questions == askedBefore + 1,
+      "a layout with no wallpaper of its own can't be recognized that way: Decal asks once, and keeps the answer")
+swipe(to: "D4", restarted)
+swipe(to: "D5", restarted)
+check(store.activeLayoutID == plain && questions == askedBefore + 1, "and recognizes both desktops after that, without asking again")
+swipe(to: "D1", restarted)
+check(store.activeLayoutID == everywhere && questions == askedBefore + 1, "with every layout placed, other desktops aren't asked about")
+// Assigned to a desktop in the Dock (Options › Assign To), macOS puts every new window of Decal's on that desktop, so a
+// mark made anywhere else lands there. (On 2026-12-07 that made three marks a second, and kept the window server busy.)
+restarted.check() // a moment on desktop 1: its new mark is seen there
+assignedDesk = "D1"
+let marksBefore = restarted.markers.marks.count
+func marksOnD1() -> Int { restarted.markers.marks.filter { restartMarks[$0.id] == "D1" }.count }
+let d1Marks = marksOnD1()
+swipe(to: "D6", restarted) // a desktop not seen before
+for _ in 0..<6 { restarted.check() }
+check(store.activeLayoutID == everywhere && restarted.markers.marks.count == marksBefore
+      && restarted.markers.marks.allSatisfy { restartMarks[$0.id] != "D6" },
+      "assigned to a desktop in the Dock, a desktop Decal can't mark gets the layout for all desktops, and marks don't pile up")
+let refusal = store.showOnlyOnDesktopShowing(study, screen: nil)
+check(refusal?.contains("Assign To") == true && store.layouts.first { $0.id == study }?.showOn == .allDesktops,
+      "Only This Desktop says how to undo the Dock assignment, instead of marking the wrong desktop")
+swipe(to: "D1", restarted)
+check(store.activeLayoutID == everywhere && restarted.markers.showing(on: "Main").count == 1
+      && marksOnD1() == d1Marks,
+      "back on the desktop Decal is assigned to, its own mark is left as it was")
+assignedDesk = nil
+store.deleteLayout(plain)
 store.deleteLayout(side)
 store.deleteLayout(study)
 store.switchToLayout(everywhere)
@@ -1389,8 +1389,10 @@ if let bar = canvas.toolbarFrame {
     // A button follows the mouse until it is let go, taking the release from the event queue: queue the
     // release first, then deliver the press.
     let editButton = CGPoint(x: bar.minX + CanvasToolbar.padding + CanvasToolbar.buttonSize.width / 2, y: bar.midY)
+    // (The release is stamped after the press: macOS 27 drops a click whose release comes first.)
+    let pressedAt = ProcessInfo.processInfo.systemUptime
     func buttonEvent(_ type: NSEvent.EventType) -> NSEvent {
-        NSEvent.mouseEvent(with: type, location: editButton, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+        NSEvent.mouseEvent(with: type, location: editButton, modifierFlags: [], timestamp: pressedAt + (type == .leftMouseUp ? 0.05 : 0),
                            windowNumber: canvasWindow.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
                            pressure: type == .leftMouseUp ? 0 : 1)!
     }
@@ -1457,6 +1459,11 @@ var tokenAnswers: [Answer] = []
 var lyricsAnswer: Answer = (404, [:], Data())
 var searchAnswer: Answer = (200, [:], json([Any]()))
 var networkDown = false
+/// The fake Spotify's Liked Songs, by URI ("spotify:track:…"), and an answer that refuses any change or question.
+var likedSongs: Set<String> = []
+var libraryRefusal: Answer?
+/// How long the fake Spotify takes to say whether songs are liked (answering as things stood when asked).
+var libraryDelay: TimeInterval = 0
 fakeNet.handler = { request in
     if networkDown { throw URLError(.notConnectedToInternet) }
     let url = request.url!
@@ -1465,6 +1472,18 @@ fakeNet.handler = { request in
         return tokenAnswers.count > 1 ? tokenAnswers.removeFirst() : (tokenAnswers.first ?? (400, [:], json(["error": "invalid_request"])))
     case ("api.spotify.com", "/v1/me/player"):
         return playerAnswers.count > 1 ? playerAnswers.removeFirst() : (playerAnswers.first ?? (204, [:], Data()))
+    case ("api.spotify.com", "/v1/me/library"), ("api.spotify.com", "/v1/me/library/contains"):
+        if let refusal = libraryRefusal { return refusal }
+        let uris = (queryItems(url)["uris"] ?? "").split(separator: ",").map(String.init)
+        switch request.httpMethod ?? "GET" {
+        case "PUT": likedSongs.formUnion(uris)
+        case "DELETE": likedSongs.subtract(uris)
+        default:
+            let answer = json(uris.map { likedSongs.contains($0) })
+            if libraryDelay > 0 { Thread.sleep(forTimeInterval: libraryDelay) }
+            return (200, ["Content-Type": "application/json"], answer)
+        }
+        return (200, [:], Data())
     case ("i.scdn.co", _):
         return (200, ["Content-Type": "image/png"], artPNG)
     case ("lrclib.net", "/api/get"):
@@ -1487,8 +1506,8 @@ let signInItems = queryItems(signInAddress)
 check(signInAddress.host == "accounts.spotify.com" && signInItems["response_type"] == "code" && signInItems["client_id"] == "CLIENT"
       && signInItems["code_challenge_method"] == "S256" && signInItems["code_challenge"] == "CH" && signInItems["state"] == "ST"
       && signInItems["redirect_uri"] == "http://127.0.0.1:50123/callback"
-      && signInItems["scope"] == "user-read-currently-playing user-read-playback-state",
-      "the sign-in asks for a code with PKCE, only the two read scopes, and returns to 127.0.0.1")
+      && signInItems["scope"] == "user-read-currently-playing user-read-playback-state user-library-read user-library-modify",
+      "the sign-in asks for a code with PKCE, the two read scopes and Liked Songs, and returns to 127.0.0.1")
 let lrc = "[ar:Someone]\n[offset:+500]\n[00:01.00]First\n[00:05.50][00:20.00]Chorus <00:06.00>word\n[00:10]\n[00:12:50]Old style\n"
 let parsedLRC = LRC.parse(lrc)
 check(parsedLRC.map { $0.text } == ["First", "Chorus word", "", "Old style", "Chorus word"]
@@ -1521,15 +1540,92 @@ check(timedLine.words.count == 2 && timedLine.words[0].pieces.count == 2 && abs(
 let hanzi = Karaoke.line(LyricLine(time: 0, text: "你好世界"), next: 4, songLength: 60)
 check(hanzi.words.count == 4 && hanzi.words.allSatisfy { !$0.spaced }, "Chinese or Japanese lyrics light up a character at a time")
 let code = SpotifyAppRemote.code
-let playPauseEvent = SpotifyAppRemote.appleEvent(for: .playPause)
-let seekEvent = SpotifyAppRemote.appleEvent(for: .seek(42.5))
+let playPauseEvent = SpotifyAppRemote.appleEvent(for: .playPause, to: 4242)
+let seekEvent = SpotifyAppRemote.appleEvent(for: .seek(42.5), to: 4242)
 check(playPauseEvent.eventClass == code("spfy") && playPauseEvent.eventID == code("PlPs")
-      && SpotifyAppRemote.appleEvent(for: .next).eventID == code("Next") && SpotifyAppRemote.appleEvent(for: .previous).eventID == code("Prev"),
+      && SpotifyAppRemote.appleEvent(for: .next, to: 4242).eventID == code("Next")
+      && SpotifyAppRemote.appleEvent(for: .previous, to: 4242).eventID == code("Prev"),
       "the buttons send the Spotify app its own playpause, next track and previous track commands")
 check(seekEvent.eventClass == code("core") && seekEvent.eventID == code("setd")
       && seekEvent.paramDescriptor(forKeyword: code("data"))?.doubleValue == 42.5
       && seekEvent.paramDescriptor(forKeyword: code("----"))?.descriptorType == code("obj "),
       "dragging the progress bar sets Spotify's player position, in seconds")
+let eventAddress = playPauseEvent.attributeDescriptor(forKeyword: code("addr"))
+let addressedPID = eventAddress.flatMap { $0.data.count == 4 ? $0.data.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) } : nil }
+check(eventAddress?.descriptorType == code("kpid") && addressedPID == 4242,
+      "commands go to the running Spotify app's process, not to whatever macOS has on file as \"Spotify\"")
+
+// The real remote's asking, waiting and giving up, with stand-ins for macOS and Spotify.
+final class MacOSStandIn {
+    private let lock = NSLock()
+    /// What macOS says when it isn't asking the user, and what the user says when asked.
+    private var answer: OSStatus = noErr, userAnswer: OSStatus = noErr
+    /// Never answers, until `release`.
+    private var stuck = false
+    private let userAnswered = DispatchSemaphore(value: 0), unstuck = DispatchSemaphore(value: 0)
+    private var sentSoFar: [PlayerCommand] = [], pidsSoFar: [pid_t] = []
+    var sent: [PlayerCommand] { lock.lock(); defer { lock.unlock() }; return sentSoFar }
+    var pids: [pid_t] { lock.lock(); defer { lock.unlock() }; return pidsSoFar }
+    func says(_ status: OSStatus) { lock.lock(); answer = status; lock.unlock() }
+    func userSays(_ status: OSStatus) { lock.lock(); userAnswer = status; lock.unlock(); userAnswered.signal() }
+    func getsStuck(_ isStuck: Bool) { lock.lock(); stuck = isStuck; lock.unlock() }
+    func release() { unstuck.signal() }
+    func permission(_ pid: pid_t, _ command: PlayerCommand, _ ask: Bool) -> OSStatus {
+        lock.lock(); let isStuck = stuck, status = answer; lock.unlock()
+        if isStuck { unstuck.wait(); return noErr }
+        guard ask, status == SpotifyAppRemote.needsConsent else { return status }
+        userAnswered.wait()
+        lock.lock(); defer { lock.unlock() }; return userAnswer
+    }
+    func post(_ command: PlayerCommand, _ pid: pid_t) -> PlayerCommandFailure? {
+        lock.lock(); sentSoFar.append(command); pidsSoFar.append(pid); lock.unlock()
+        return nil
+    }
+}
+let macOS = MacOSStandIn()
+let appRemote = SpotifyAppRemote()
+appRemote.answerWait = 0.4
+appRemote.findSpotify = { 4242 }
+appRemote.permission = macOS.permission
+appRemote.post = macOS.post
+var remoteAnswers: [PlayerCommandFailure?] = []
+appRemote.send(.next) { remoteAnswers.append($0) }
+check(waitFor(2) { remoteAnswers.count == 1 } && remoteAnswers == [nil] && macOS.sent == [.next] && macOS.pids == [4242],
+      "once macOS says Decal may control Spotify, a press goes straight to the Spotify app")
+remoteAnswers = []
+macOS.says(SpotifyAppRemote.needsConsent)
+appRemote.send(.playPause) { remoteAnswers.append($0) }
+let askedFirst = waitFor(2) { remoteAnswers == [.asking] }
+appRemote.send(.next) { remoteAnswers.append($0) }
+check(askedFirst && remoteAnswers == [.asking, .asking] && macOS.sent == [.next],
+      "the first time, macOS asks the user, and presses meanwhile are told so instead of piling up")
+macOS.userSays(noErr)
+macOS.says(noErr)
+check(waitFor(2) { remoteAnswers.count == 3 } && remoteAnswers[2] == nil && macOS.sent == [.next, .playPause],
+      "once the user allows it, the press that asked goes through")
+remoteAnswers = []
+macOS.says(SpotifyAppRemote.needsConsent)
+appRemote.send(.playPause) { remoteAnswers.append($0) }
+_ = waitFor(2) { remoteAnswers == [.asking] }
+macOS.userSays(OSStatus(errAEEventNotPermitted))
+macOS.says(OSStatus(errAEEventNotPermitted))
+check(waitFor(2) { remoteAnswers == [.asking, .notAllowed] } && macOS.sent.count == 2,
+      "if the user doesn't allow it, nothing is sent and the widget says so")
+remoteAnswers = []
+macOS.says(noErr)
+macOS.getsStuck(true)
+appRemote.send(.next) { remoteAnswers.append($0) }
+check(waitFor(2) { remoteAnswers == [.noAnswer] }, "when no answer comes (macOS can get stuck on Spotify), the press says so instead of waiting forever")
+macOS.getsStuck(false)
+appRemote.send(.playPause) { remoteAnswers.append($0) }
+check(waitFor(2) { remoteAnswers == [.noAnswer, nil] } && macOS.sent.last == .playPause,
+      "and the next press still goes through, instead of waiting behind the stuck one")
+macOS.release()
+pump(0.3)
+check(remoteAnswers.count == 2, "an answer that comes after giving up changes nothing")
+appRemote.findSpotify = { nil }
+appRemote.send(.next) { remoteAnswers.append($0) }
+check(remoteAnswers.last == .notRunning && !appRemote.isAvailable, "with Spotify closed, a press says so at once")
 let palette = ArtPalette.from(NSImage(contentsOf: paletteURL))
 let mainColor = palette.primary.usingColorSpace(.sRGB)!, otherColor = palette.secondary.usingColorSpace(.sRGB)!
 check(mainColor.redComponent > 0.6 && mainColor.blueComponent < 0.35 && otherColor.blueComponent > 0.6,
@@ -1577,10 +1673,17 @@ final class FakeRemote: SpotifyRemoteControl {
     var isAvailable = true
     var failure: PlayerCommandFailure?
     private(set) var sent: [PlayerCommand] = []
+    /// Times Spotify was opened, and whether each brought it forward.
+    private(set) var opens: [Bool] = []
     func send(_ command: PlayerCommand, completion: @escaping (PlayerCommandFailure?) -> Void) {
         sent.append(command)
         let failure = self.failure
         DispatchQueue.main.async { completion(failure) }
+    }
+    func openApp(activate: Bool, completion: @escaping (Bool) -> Void) {
+        opens.append(activate)
+        isAvailable = true
+        DispatchQueue.main.async { completion(true) }
     }
 }
 let remote = FakeRemote()
@@ -1669,7 +1772,16 @@ check(waitFor(2) { !manager.nowPlayingViewer.isOpen && manager.nowPlayingViewer.
 playerAnswers = [(204, [:], Data())]
 player.refreshNow()
 check(waitFor(5) { player.status == .nothingPlaying }, "Spotify saying nothing is playing is understood")
-check(waitFor(2) { panel(np) == nil } && player.playback == nil && player.lyrics == .none, "with nothing playing, the widget fades away")
+pump(0.4)
+check(panel(np) != nil && player.playback?.title == "Test Song" && player.playback?.isPlaying == false && player.artwork != nil,
+      "with nothing playing, the widget keeps showing the last song, paused")
+check(exists(store.folder.appendingPathComponent("last-song.json")) && exists(store.folder.appendingPathComponent("last-song-art.jpg")),
+      "and keeps it on disk")
+let restartedPlayer = NowPlayingCenter(folder: store.folder, vault: spotifyVault, transport: fakeNet)
+check(restartedPlayer.status == .nothingPlaying && restartedPlayer.playback?.title == "Test Song" && restartedPlayer.playback?.isPlaying == false
+      && restartedPlayer.artwork != nil, "so after a restart it shows at once, before Spotify has answered")
+player.keepsLastSong = false
+check(waitFor(2) { panel(np) == nil }, "with that turned off, the widget fades away while nothing plays")
 store.isArranging = true
 pump(0.3)
 check(manager.arrangeCanvases.contains { $0.window != nil && $0.window === manager.view(for: np)?.window },
@@ -1677,6 +1789,9 @@ check(manager.arrangeCanvases.contains { $0.window != nil && $0.window === manag
 store.isArranging = false
 pump(0.3)
 check(panel(np) == nil, "and it leaves again when arranging ends")
+player.keepsLastSong = true
+check(waitFor(2) { panel(np) != nil } && (try? String(contentsOf: store.folder.appendingPathComponent("spotify.json"), encoding: .utf8))?.contains("keepsLastSong") == true,
+      "turned back on (and remembered), the last song is back")
 
 let episode: [String: Any] = ["is_playing": true, "progress_ms": 5000, "currently_playing_type": "episode",
                               "item": ["id": "ep1", "name": "Episode One", "duration_ms": 1_800_000,
@@ -1685,6 +1800,7 @@ let episode: [String: Any] = ["is_playing": true, "progress_ms": 5000, "currentl
 playerAnswers = [(200, [:], json(episode))]
 player.refreshNow()
 check(waitFor(5) { player.playback?.kind == .episode }, "a podcast episode is understood")
+check(!player.canLike && !player.menuButtons.contains(.like), "an episode has no heart (Liked Songs holds songs)")
 pump(0.3)
 check(player.playback?.title == "Episode One" && player.playback?.artist == "The Show" && player.lyrics == .none && panel(np) != nil,
       "it shows the episode and the show, without looking for lyrics")
@@ -1708,6 +1824,24 @@ playerAnswers = [(401, [:], Data()), trackAnswer(id: "track2", title: "Second So
 tokenAnswers = [(200, [:], json(["access_token": "A3", "expires_in": 3600, "refresh_token": "R2"] as [String: Any]))]
 player.refreshNow()
 check(waitFor(5) { savedTokens()?.refreshToken == "R2" }, "a new refresh token from Spotify replaces the old one")
+check(savedTokens()?.scope == "user-read-currently-playing user-read-playback-state",
+      "renewals that don't name the permissions keep the sign-in's own (not whatever Decal asks for now)")
+check(player.canLike && player.liked == nil && !fakeNet.requests.contains { $0.url?.path.hasPrefix("/v1/me/library") == true },
+      "with a sign-in from before the heart, Spotify isn't asked about Liked Songs: the heart starts empty")
+tokenAnswers = [(200, [:], json(["access_token": "A4", "expires_in": 3600, "refresh_token": "R3",
+                                 "scope": SpotifyAuth.scopes.joined(separator: " ")] as [String: Any]))]
+sentToBrowser = nil
+let songToLike = player.playback?.id ?? ""
+var sawSigningIn = false
+player.press(.like)
+check(waitFor(5) { sawSigningIn = sawSigningIn || player.status == .signingIn; return player.liked == true }
+      && likedSongs.contains("spotify:track:\(songToLike)") && !sawSigningIn && player.status == .playing
+      && queryItems(sentToBrowser)["scope"]?.contains("user-library-modify") == true,
+      "the first like asks Spotify (in the browser) to allow Liked Songs, then likes the song; the player stays up meanwhile")
+let likeRequest = fakeNet.requests.last { $0.url?.path == "/v1/me/library" }
+check(likeRequest?.httpMethod == "PUT" && queryItems(likeRequest?.url)["uris"] == "spotify:track:\(songToLike)"
+      && likeRequest?.value(forHTTPHeaderField: "Authorization") == "Bearer A4",
+      "liking puts the song's Spotify URI in the library (PUT /me/library), with the new sign-in")
 
 player.cadence = (playing: 3, paused: 8, nothing: 12)
 playerAnswers = [(429, ["Retry-After": "7"], Data())]
@@ -1761,10 +1895,10 @@ _ = waitFor(5) { player.artwork != nil }
 pump(0.5)
 check(player.canControl, "with Spotify open on this Mac, the player's buttons work")
 if let p = panel(np), let tileView = manager.view(for: np), let content = tileView.playerContentFrame(), let playing = player.playback {
-    let tile = NowPlayingTile.Layout(size: content.size, hasLength: playing.durationMs > 0)
+    let tile = NowPlayingTile.Layout(size: content.size, hasLength: playing.durationMs > 0, likeable: player.canLike)
     func onTile(_ point: CGPoint) -> NSPoint { NSPoint(x: content.minX + point.x, y: content.maxY - point.y) }
     func onTile(_ rect: CGRect) -> NSPoint { onTile(CGPoint(x: rect.midX, y: rect.midY)) }
-    check(tile.buttons.count == 3 && tile.bar != nil && tile.art.width >= content.height - 1,
+    check(PlayerButton.transport.allSatisfy { tile.buttons[$0] != nil } && tile.bar != nil && tile.art.width >= content.height - 1,
           "the medium player keeps its big art, with back, play/pause and next and a progress bar beside it")
     snapshot(tileView, "widget-now-playing-glass.png")
     let wasPlaying = playing.isPlaying
@@ -1773,6 +1907,58 @@ if let p = panel(np), let tileView = manager.view(for: np), let content = tileVi
           "the widget's play/pause button pauses at once, without opening the full view")
     click(onTile(tile.buttons[.next]!), in: p)
     check(remote.sent.last == .next, "its next button skips to the next song")
+    if let heart = tile.buttons[.like] {
+        check(heart.minX >= tile.text.maxX && heart.midY < tile.text.minY + 20 && heart.maxX <= content.width + 0.5
+              && !tile.buttons.filter({ $0.key != .like }).values.contains { $0.intersects(heart) },
+              "a song that can be liked has a heart at the end of its name, apart from the other buttons")
+        _ = waitFor(3) { player.liked != nil } // Spotify is asked about the song when it shows
+        let wasLiked = player.liked == true
+        let song = "spotify:track:\(player.playback?.id ?? "")"
+        func clickHeart() {
+            _ = waitFor(3) { !player.liking } // (a press while the last one is still on its way is ignored)
+            click(onTile(heart), in: p)
+        }
+        clickHeart()
+        check(waitFor(3) { player.liked == !wasLiked && likedSongs.contains(song) == !wasLiked },
+              "clicking the heart \(wasLiked ? "takes the song out of" : "puts the song in") Liked Songs")
+        clickHeart()
+        check(waitFor(3) { player.liked == wasLiked && likedSongs.contains(song) == wasLiked }, "and clicking it again changes it back")
+        libraryRefusal = (500, [:], Data())
+        clickHeart()
+        check(waitFor(3) { player.controlNote?.contains("500") == true } && player.liked == wasLiked && likedSongs.contains(song) == wasLiked,
+              "when Spotify won't change Liked Songs, the heart goes back and the widget says so")
+        // Spotify saying the sign-in lacks the permission after all: asked about once, never round and round.
+        var browserOpens = 0
+        let linkBrowser = player.openBrowser
+        player.openBrowser = { url in // the browser comes straight back, allowed
+            browserOpens += 1
+            let items = queryItems(url)
+            var back = URLComponents(string: items["redirect_uri"] ?? "")!
+            back.queryItems = [URLQueryItem(name: "code", value: "MORE"), URLQueryItem(name: "state", value: items["state"])]
+            URLSession.shared.dataTask(with: back.url!) { _, _, _ in }.resume()
+        }
+        tokenAnswers = [(200, [:], json(["access_token": "L2", "expires_in": 3600, "refresh_token": "LR2",
+                                         "scope": SpotifyAuth.scopes.joined(separator: " ")] as [String: Any]))]
+        libraryRefusal = (403, [:], json(["error": ["status": 403, "message": "Insufficient client scope"]] as [String: Any]))
+        clickHeart()
+        check(waitFor(8) { player.controlNote?.contains("Insufficient client scope") == true } && browserOpens == 1
+              && player.liked == wasLiked && player.status == .playing,
+              "when Spotify says the sign-in can't change Liked Songs, Decal asks to allow it once (not over and over), then says why")
+        player.openBrowser = linkBrowser
+        libraryRefusal = nil
+    } else {
+        check(false, "the playing widget shows a heart")
+    }
+    let playingNow = player.playback?.isPlaying == true
+    let menu = manager.contextMenu(for: np)
+    let menuTitles = menu.items.map { $0.title }
+    let voiceOver = tileView.accessibilityCustomActions()?.map { $0.name } ?? []
+    let playerTitles = [playingNow ? "Pause" : "Play", "Next", "Previous", player.liked == true ? "Remove from Liked Songs" : "Add to Liked Songs"]
+    let sentBeforeMenu = remote.sent.count
+    if let next = menu.items.firstIndex(where: { $0.title == "Next" }) { menu.performActionForItem(at: next) }
+    check(menuTitles.firstIndex(of: playerTitles[0]).map { Array(menuTitles[$0..<min($0 + 4, menuTitles.count)]) } == playerTitles
+          && voiceOver == playerTitles && remote.sent.count == sentBeforeMenu + 1 && remote.sent.last == .next,
+          "its right-click menu and VoiceOver offer play or pause, next, previous and the heart, and they work (menu: \(menuTitles))")
     click(onTile(tile.buttons[.previous]!), in: p)
     check(remote.sent.last == .seek(0), "back, partway into a song, starts it again")
     click(onTile(tile.buttons[.previous]!), in: p)
@@ -1790,15 +1976,24 @@ if let p = panel(np), let tileView = manager.view(for: np), let content = tileVi
     }
     remote.isAvailable = false
     player.refreshControlAvailability()
+    player.launchWait = 0.1
     let sentBefore = remote.sent.count
     click(onTile(tile.buttons[.playPause]!), in: p)
-    check(remote.sent.count == sentBefore && player.controlNote?.contains("Open Spotify") == true && !player.canControl,
-          "with Spotify closed on this Mac, the buttons say to open it (and never open it themselves)")
+    check(remote.opens == [false] && waitFor(2) { remote.sent.count == sentBefore + 1 } && remote.sent.last == .playPause && player.canControl,
+          "with Spotify closed on this Mac, a button opens it (in the background), then does its job")
     remote.isAvailable = true
     player.refreshControlAvailability()
     remote.failure = .notAllowed
     player.playPause()
     check(waitFor(2) { player.controlNote?.contains("Automation") == true }, "if Decal isn't allowed to control Spotify, it says where to allow it")
+    remote.failure = .asking
+    player.playPause()
+    check(waitFor(2) { player.controlNote?.contains("Click Allow") == true }, "while macOS asks whether Decal may control Spotify, the widget says to click Allow")
+    remote.isAvailable = false
+    let sentBeforeAsking = remote.sent.count
+    player.playPause()
+    pump(0.8)
+    check(remote.sent.count == sentBeforeAsking + 1, "a just-opened Spotify isn't sent the press again while macOS is asking")
     remote.failure = nil
 } else {
     check(false, "the playing widget shows the player's buttons")
@@ -1817,10 +2012,12 @@ check(player.playback?.isPlaying == false, "an answer from Spotify asked for bef
 player.spotifyAnnounced(Notification(name: Notification.Name("com.spotify.client.PlaybackStateChanged"), object: nil,
                                      userInfo: ["Track ID": "spotify:track:track1", "Player State": "Paused", "Playback Position": 42.0]))
 check(player.playback?.isPlaying == false && abs((player.playback?.progress(at: Date()) ?? 0) - 42) < 0.5,
-      "when the Spotify app says it paused (and where), the player shows it straight away")
+      "when the Spotify app says it paused (and where), the player shows it straight away"
+      + " (showing \(player.playback?.id ?? "nothing"), \(player.playback?.isPlaying == true ? "playing" : "paused") at \(Int(player.playback?.progress(at: Date()) ?? -1)) s, \(player.status))")
 // Skipping: the new song shows as soon as the Spotify app says so, and the art stays until the new art comes.
 _ = waitFor(5) { player.artwork != nil }
 let artBefore = player.artwork
+likedSongs.insert("spotify:track:track9")
 playerAnswers = [trackAnswer(id: "track1", title: "Test Song")] // Spotify's servers haven't caught up yet
 player.spotifyAnnounced(Notification(name: Notification.Name("com.spotify.client.PlaybackStateChanged"), object: nil,
                                      userInfo: ["Track ID": "spotify:track:track9", "Name": "Next Song", "Artist": "Someone Else",
@@ -1828,6 +2025,7 @@ player.spotifyAnnounced(Notification(name: Notification.Name("com.spotify.client
 check(player.playback?.title == "Next Song" && player.playback?.id == "track9" && player.playback?.durationMs == 180_000
       && player.artwork != nil && player.artwork === artBefore,
       "on a skip, the new song's name shows at once (from the Spotify app), and the old art stays until the new art comes")
+check(waitFor(5) { player.playback?.id == "track9" && player.liked == true }, "a song already in Liked Songs shows a full heart")
 pump(1.2)
 check(player.playback?.title == "Next Song", "an answer from Spotify's servers that hasn't caught up doesn't bring the old song back")
 playerAnswers = [trackAnswer(id: "track9", title: "Next Song")]
@@ -1838,6 +2036,32 @@ playerAnswers = [trackAnswer(id: "track9", title: "Next Song"), trackAnswer(id: 
                  trackAnswer(id: "track10", title: "Third Song")]
 player.next()
 check(waitFor(4) { player.playback?.title == "Third Song" }, "after pressing next, the new song shows within a second or two")
+// Skipping through songs in Spotify: each new song is asked about, even while the answer about the last is on its way.
+func announce(_ id: String, _ name: String) {
+    player.spotifyAnnounced(Notification(name: Notification.Name("com.spotify.client.PlaybackStateChanged"), object: nil,
+                                         userInfo: ["Track ID": "spotify:track:\(id)", "Name": name, "Artist": "Someone", "Album": "Album",
+                                                    "Duration": 180_000, "Playback Position": 0.5, "Player State": "Playing"]))
+}
+libraryDelay = 0.6
+likedSongs.insert("spotify:track:track20")
+playerAnswers = [trackAnswer(id: "track20", title: "Liked One")]
+announce("track19", "Skipped One")
+pump(0.1)
+announce("track20", "Liked One")
+check(waitFor(5) { player.playback?.id == "track20" && player.liked == true },
+      "skipping quickly, a song already in Liked Songs still shows a full heart")
+// Liking a song while Decal is still asking about it: the answer, from before the like, doesn't undo it.
+playerAnswers = [trackAnswer(id: "track21", title: "New One")]
+announce("track21", "New One")
+pump(0.1)
+player.press(.like)
+pump(1.5)
+check(player.playback?.id == "track21" && player.liked == true && likedSongs.contains("spotify:track:track21"),
+      "a like made while Decal is asking about the song isn't undone by the answer")
+libraryDelay = 0
+let libraryAsk = fakeNet.requests.last { $0.url?.path == "/v1/me/library/contains" }?.url
+check(libraryAsk?.absoluteString.contains("uris=spotify%3Atrack%3A") == true,
+      "songs are named to Spotify's library as its own examples do (spotify%3Atrack%3A…)")
 // Nothing is asked of Spotify while nothing could show it.
 check(player.isWanted, "with a Now Playing widget on screen, Spotify is asked")
 player.screensSleepChanged(asleep: true)
@@ -1862,7 +2086,8 @@ pump(1.2)
 player.refreshNow()
 _ = waitFor(5) { player.playback?.isPlaying == true }
 
-// Popping in and out
+// Popping in and out (for a widget set to leave the desktop while nothing plays)
+player.keepsLastSong = false
 playerAnswers = [(204, [:], Data())]
 player.refreshNow()
 check(waitFor(5) { player.status == .nothingPlaying } && waitFor(2) { panel(np) == nil }, "when the music stops, the widget fades away")
@@ -1873,6 +2098,7 @@ let springing = manager.view(for: np)?.isSpringingIn == true
 let fadingIn = (panel(np)?.alphaValue ?? 1) < 1
 check(springing && fadingIn, "springing in and fading up, rather than just appearing")
 check(waitFor(2) { panel(np)?.alphaValue == 1 }, "and settling, fully there")
+player.keepsLastSong = true
 _ = waitFor(5) { player.artwork != nil }
 _ = waitFor(5) { if case .ready = player.lyrics { return true }; return false }
 
@@ -1898,12 +2124,14 @@ print("INFO the self-test used \(Int(closedCPU.rounded()))% of one core before t
 check(manager.nowPlayingViewer.showsLyrics, "with lyrics, the full view shows them beside the art")
 if let viewer = manager.nowPlayingViewer.currentWindow, let content = viewer.contentView {
     let size = content.bounds.size
-    let full = NowPlayingFullView.Layout(size: size, withLyrics: true)
+    let full = NowPlayingFullView.Layout(size: size, withLyrics: true, likeable: player.canLike)
     func inView(_ point: CGPoint) -> NSPoint { NSPoint(x: point.x, y: size.height - point.y) }
     func press(_ point: CGPoint) {
         // SwiftUI follows the mouse until it is let go, taking the release from the event queue.
+        // (The release is stamped after the press: macOS 27 drops a click whose release comes first.)
+        let pressedAt = ProcessInfo.processInfo.systemUptime
         func event(_ type: NSEvent.EventType) -> NSEvent {
-            NSEvent.mouseEvent(with: type, location: inView(point), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            NSEvent.mouseEvent(with: type, location: inView(point), modifierFlags: [], timestamp: pressedAt + (type == .leftMouseUp ? 0.05 : 0),
                                windowNumber: viewer.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
                                pressure: type == .leftMouseUp ? 0 : 1)!
         }
@@ -1937,6 +2165,13 @@ if let viewer = manager.nowPlayingViewer.currentWindow, let content = viewer.con
     check(remote.sent.last == .next, "→ skips to the next song")
     key(123, in: viewer)
     check(remote.sent.last == .seek(0) || remote.sent.last == .previous, "← goes back")
+    check(full.heart.minX >= full.text.maxX && full.heart.maxX <= full.info.maxX + 0.5 && abs(full.heart.midY - (full.text.minY + 17)) < 6,
+          "the full view has the heart at the end of the title's line")
+    let likedBeforeKey = player.liked == true
+    key(37, in: viewer, chars: "l")
+    check(waitFor(3) { player.liked == !likedBeforeKey }, "L likes the song (or unlikes it)")
+    key(37, in: viewer, chars: "l")
+    _ = waitFor(3) { player.liked == likedBeforeKey }
     // Paused just into "Line three" (from 70 s): its first word is part lit, for the picture.
     playerAnswers = [trackAnswer(playing: false, progress: 70_500)]
     pump(1.2)
@@ -1972,10 +2207,12 @@ check(waitFor(3) { manager.nowPlayingViewer.isOpen } && waitFor(2) { !manager.no
       "a song without lyrics gets the art alone in the middle")
 pump(1.2)
 if let content = manager.nowPlayingViewer.currentWindow?.contentView {
-    let centered = NowPlayingFullView.Layout(size: content.bounds.size, withLyrics: false)
-    let split = NowPlayingFullView.Layout(size: content.bounds.size, withLyrics: true)
+    let centered = NowPlayingFullView.Layout(size: content.bounds.size, withLyrics: false, likeable: player.canLike)
+    let split = NowPlayingFullView.Layout(size: content.bounds.size, withLyrics: true, likeable: player.canLike)
     check(abs(centered.art.midX - content.bounds.width / 2) < 1 && centered.art.width > split.art.width,
           "centered, and bigger than beside lyrics")
+    check(!centered.likeable || (abs(centered.text.midX - centered.art.midX) < 1 && centered.heart.minX >= centered.text.maxX),
+          "centered, the title stays in the middle, with the heart at the end of its line")
     snapshot(content, "now-playing-centered.png")
 }
 manager.nowPlayingViewer.close()
@@ -2087,6 +2324,34 @@ if snapshotFolder != nil {
     if let content = settingsWindow.contentView { snapshot(content, "studio-spotify.png") }
     settingsWindow.orderOut(nil)
 }
+// Signed in, nothing playing, nothing remembered: the same player, waiting for music; it starts Spotify.
+player.signOut()
+check(!exists(store.folder.appendingPathComponent("last-song.json")), "signing out forgets the last song")
+playerAnswers = [(204, [:], Data())]
+tokenAnswers = [(200, [:], json(["access_token": "W1", "expires_in": 3600, "refresh_token": "WR1"] as [String: Any]))]
+player.returnAddress = .appLink // the browser stand-in answers through a decal:// link
+player.signIn()
+check(waitFor(5) { player.status == .nothingPlaying && player.isSignedIn } && player.playback == nil,
+      "signed in with nothing playing, there's no song to show")
+pump(0.5)
+if let p = panel(np), let tileView = manager.view(for: np), let content = tileView.playerContentFrame() {
+    store.update(np) { $0.style = .plain } // a dark tile of its own, which a picture can show
+    pump(0.4)
+    snapshot(tileView, "widget-waiting.png")
+    store.update(np) { $0.style = .glass }
+    pump(0.3)
+    let waiting = NowPlayingTile.Layout(size: content.size, hasLength: false, likeable: false)
+    remote.isAvailable = false
+    click(NSPoint(x: content.minX + waiting.text.midX, y: content.maxY - waiting.text.minY - 8), in: p)
+    check(remote.opens.last == true && !manager.nowPlayingViewer.isOpen, "the widget still shows, waiting; clicking it opens Spotify")
+    remote.isAvailable = false
+    let playButton = waiting.buttons[.playPause]!
+    click(NSPoint(x: content.minX + playButton.midX, y: content.maxY - playButton.midY), in: p)
+    check(remote.opens.last == false && waitFor(2) { remote.sent.last == .play }, "its play button opens Spotify in the background and starts the music")
+} else {
+    check(false, "the widget still shows while waiting for music")
+}
+player.returnAddress = .loopback
 store.delete(np)
 pump(0.2)
 check(!player.widgetsPresent, "with no Now Playing widget left, Spotify isn't asked anything")

@@ -356,45 +356,24 @@ struct Wallpaper: Codable, Equatable {
     }
 }
 
-/// A desktop (Space), by the ID macOS keeps for it in the Dock's list (com.apple.spaces).
-struct DesktopID: Codable, Hashable {
-    /// The display the desktop belongs to: "Main", or the display's own ID when it has desktops of its own.
-    var display: String
-    /// The desktop's uuid in that list. The first desktop's is often empty.
-    var uuid: String
-}
-
 /// Where a layout shows.
 enum ShowOn: Codable, Equatable {
     case allDesktops
-    /// One desktop. Nil while Decal can't tell desktops apart; it then asks once per desktop after a restart.
-    case oneDesktop(DesktopID?)
+    /// The desktop where it was chosen. After a restart Decal finds that desktop again by its wallpaper,
+    /// or asks (see Desktops.swift).
+    case oneDesktop
 
-    var isOneDesktop: Bool {
-        if case .oneDesktop = self { return true }
-        return false
-    }
+    private enum CodingKeys: String, CodingKey { case kind }
 
-    private enum CodingKeys: String, CodingKey { case kind, desktop }
-
+    // Saved as {"kind": …}. Files from before 0.7.2 also name the desktop (the Dock's id for it), which is ignored.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        if try c.decodeIfPresent(String.self, forKey: .kind) == "oneDesktop" {
-            self = .oneDesktop(try c.decodeIfPresent(DesktopID.self, forKey: .desktop))
-        } else {
-            self = .allDesktops
-        }
+        self = try c.decodeIfPresent(String.self, forKey: .kind) == "oneDesktop" ? .oneDesktop : .allDesktops
     }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
-        switch self {
-        case .allDesktops:
-            try c.encode("allDesktops", forKey: .kind)
-        case .oneDesktop(let desktop):
-            try c.encode("oneDesktop", forKey: .kind)
-            try c.encodeIfPresent(desktop, forKey: .desktop)
-        }
+        try c.encode(self == .oneDesktop ? "oneDesktop" : "allDesktops", forKey: .kind)
     }
 }
 
@@ -406,6 +385,9 @@ struct Layout: Codable, Identifiable, Equatable {
     /// Nil leaves the wallpaper as it is when switching to this layout.
     var wallpaper: Wallpaper?
     var showOn = ShowOn.allDesktops
+
+    /// The picture copies it uses: its widgets' and its wallpaper's.
+    var files: [String] { widgets.flatMap { $0.files } + [wallpaper?.file].compactMap { $0 } }
 
     init(name: String = "Layout", widgets: [Widget] = [], wallpaper: Wallpaper? = nil) {
         self.name = name

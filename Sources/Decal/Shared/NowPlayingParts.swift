@@ -36,20 +36,29 @@ struct ArtworkView: View {
 /// The player's buttons, left to right.
 enum PlayerButton: CaseIterable, Hashable {
     case previous, playPause, next
+    /// The heart: Liked Songs.
+    case like
 
-    func symbol(playing: Bool) -> String {
+    /// Back, play/pause and next: the row of buttons (the heart sits at the end of the song's name).
+    static let transport: [PlayerButton] = [.previous, .playPause, .next]
+    /// The order menus list them in: play or pause first.
+    static let menuOrder: [PlayerButton] = [.playPause, .next, .previous, .like]
+
+    func symbol(playing: Bool, liked: Bool) -> String {
         switch self {
         case .previous: return "backward.fill"
         case .playPause: return playing ? "pause.fill" : "play.fill"
         case .next: return "forward.fill"
+        case .like: return liked ? "heart.fill" : "heart"
         }
     }
 
-    func label(playing: Bool) -> String {
+    func label(playing: Bool, liked: Bool) -> String {
         switch self {
         case .previous: return "Previous"
         case .playPause: return playing ? "Pause" : "Play"
         case .next: return "Next"
+        case .like: return liked ? "Remove from Liked Songs" : "Add to Liked Songs"
         }
     }
 }

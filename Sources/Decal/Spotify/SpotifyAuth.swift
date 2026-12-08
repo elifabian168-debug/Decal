@@ -14,7 +14,6 @@ struct SpotifyTokens: Codable, Equatable {
 }
 
 enum SpotifyAuthError: Error, Equatable {
-    case noClientID
     case listenerFailed
     case timedOut
     case cancelled
@@ -26,7 +25,6 @@ enum SpotifyAuthError: Error, Equatable {
 
     var message: String {
         switch self {
-        case .noClientID: return "Enter your Spotify app's Client ID first."
         case .listenerFailed:
             return "Decal couldn't listen for Spotify's reply on port \(SpotifyAuth.callbackPort): another app may be using it. Quit it, or try again in a minute."
         case .timedOut: return "Signing in took too long. Try again."
@@ -74,8 +72,11 @@ enum PKCE {
 enum SpotifyAuth {
     static let authorizeEndpoint = URL(string: "https://accounts.spotify.com/authorize")!
     static let tokenEndpoint = URL(string: "https://accounts.spotify.com/api/token")!
-    /// Read only: what is playing, and the state of playback.
-    static let scopes = ["user-read-currently-playing", "user-read-playback-state"]
+    /// What is playing and the state of playback (read only), and Liked Songs (`libraryScopes`).
+    static let scopes = ["user-read-currently-playing", "user-read-playback-state"] + libraryScopes
+    /// Whether a song is in Liked Songs, and putting it in or taking it out. Sign-ins from before Decal had the
+    /// heart button lack these; liking a song asks for them then.
+    static let libraryScopes = ["user-library-read", "user-library-modify"]
     /// The port Decal listens on for Spotify's answer. Spotify's dashboard wants the port spelled out, so it is
     /// fixed, and part of the redirect URI to register.
     static let callbackPort: UInt16 = 43821
@@ -105,16 +106,18 @@ enum SpotifyAuth {
                          transport: HTTPTransport, now: Date = Date()) async throws -> SpotifyTokens {
         let fields = [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", redirectURI),
                       ("client_id", clientID), ("code_verifier", verifier)]
-        return try await requestTokens(fields, keepingRefresh: nil, transport: transport, now: now)
+        return try await requestTokens(fields, renewing: nil, transport: transport, now: now)
     }
 
     /// Gets a new access token. Spotify may hand back a new refresh token too; otherwise the old one stays.
     static func refresh(_ tokens: SpotifyTokens, clientID: String, transport: HTTPTransport, now: Date = Date()) async throws -> SpotifyTokens {
         let fields = [("grant_type", "refresh_token"), ("refresh_token", tokens.refreshToken), ("client_id", clientID)]
-        return try await requestTokens(fields, keepingRefresh: tokens.refreshToken, transport: transport, now: now)
+        return try await requestTokens(fields, renewing: tokens, transport: transport, now: now)
     }
 
-    private static func requestTokens(_ fields: [(String, String)], keepingRefresh previous: String?,
+    /// `renewing`: the tokens being renewed. Their refresh token and permissions carry over when Spotify's answer
+    /// doesn't name new ones (a new sign-in without them gets what it asked for).
+    private static func requestTokens(_ fields: [(String, String)], renewing previous: SpotifyTokens?,
                                       transport: HTTPTransport, now: Date) async throws -> SpotifyTokens {
         var request = URLRequest(url: tokenEndpoint)
         request.httpMethod = "POST"
@@ -132,13 +135,13 @@ enum SpotifyAuth {
             throw SpotifyAuthError.badResponse(reply.1.statusCode)
         }
         guard let access = json["access_token"] as? String,
-              let refresh = (json["refresh_token"] as? String) ?? previous else {
+              let refresh = (json["refresh_token"] as? String) ?? previous?.refreshToken else {
             throw SpotifyAuthError.badResponse(reply.1.statusCode)
         }
         let lifetime = (json["expires_in"] as? NSNumber)?.doubleValue ?? 3600
         return SpotifyTokens(accessToken: access, refreshToken: refresh,
                              expiresAt: now.addingTimeInterval(max(60, lifetime - 60)), // renew a minute early
-                             scope: json["scope"] as? String ?? scopes.joined(separator: " "))
+                             scope: json["scope"] as? String ?? previous?.scope ?? scopes.joined(separator: " "))
     }
 }
 

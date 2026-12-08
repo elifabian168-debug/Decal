@@ -322,6 +322,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         let hasSelection: () -> Bool = { [weak self] in !(self?.store.selection.isEmpty ?? true) }
         let hasWidgets: () -> Bool = { [weak self] in !(self?.store.widgets.isEmpty ?? true) }
+        /// An item that does something to the selected widgets, available while there are some.
+        func onSelection(_ title: String, key: String = "", _ act: @escaping (WidgetStore, Set<UUID>) -> Void) -> ActionMenuItem {
+            let item = ActionMenuItem(title, key: key) { [weak self] in
+                guard let store = self?.store else { return }
+                act(store, store.selection)
+            }
+            item.isAvailable = hasSelection
+            return item
+        }
 
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About Decal",
@@ -347,12 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         fromClipboard.isAvailable = { NSPasteboard.general.hasPicture }
         file.addItem(fromClipboard)
         file.addItem(.separator())
-        let duplicate = ActionMenuItem("Duplicate", key: "d") { [weak self] in
-            guard let self = self else { return }
-            self.store.duplicate(self.store.selection)
-        }
-        duplicate.isAvailable = hasSelection
-        file.addItem(duplicate)
+        file.addItem(onSelection("Duplicate", key: "d") { $0.duplicate($1) })
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         add(file)
 
@@ -384,36 +388,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         hide.isAvailable = hasWidgets
         widgets.addItem(hide)
         widgets.addItem(.separator())
-        let front = ActionMenuItem("Bring to Front", key: "]") { [weak self] in
-            guard let self = self else { return }
-            self.store.bringToFront(self.store.selection)
-        }
-        front.isAvailable = hasSelection
-        widgets.addItem(front)
-        let back = ActionMenuItem("Send to Back", key: "[") { [weak self] in
-            guard let self = self else { return }
-            self.store.sendToBack(self.store.selection)
-        }
-        back.isAvailable = hasSelection
-        widgets.addItem(back)
+        widgets.addItem(onSelection("Bring to Front", key: "]") { $0.bringToFront($1) })
+        widgets.addItem(onSelection("Send to Back", key: "[") { $0.sendToBack($1) })
         let align = NSMenu()
-        for edge in AlignEdge.allCases {
-            let item = ActionMenuItem(edge.title) { [weak self] in
-                guard let self = self else { return }
-                self.store.align(self.store.selection, edge)
-            }
-            item.isAvailable = hasSelection
-            align.addItem(item)
-        }
+        for edge in AlignEdge.allCases { align.addItem(onSelection(edge.title) { $0.align($1, edge) }) }
         let alignItem = NSMenuItem(title: "Align", action: nil, keyEquivalent: "")
         alignItem.submenu = align
         widgets.addItem(alignItem)
         let spread = NSMenu()
         for axis in DistributeAxis.allCases {
-            let item = ActionMenuItem(axis.title) { [weak self] in
-                guard let self = self else { return }
-                self.store.distribute(self.store.selection, axis)
-            }
+            let item = onSelection(axis.title) { $0.distribute($1, axis) }
             item.isAvailable = { [weak self] in (self?.store.selection.count ?? 0) >= 3 }
             spread.addItem(item)
         }

@@ -5,13 +5,6 @@
 import AppKit
 import ScreenSaver
 
-var failures = 0
-func check(_ ok: Bool, _ what: String) {
-    print(ok ? "PASS" : "FAIL", what)
-    if !ok { failures += 1 }
-}
-func pump(_ seconds: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
-
 let arguments = CommandLine.arguments
 guard arguments.count >= 2 else {
     print("usage: saverload <bundle> [picture.png]")

@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import os
 
 enum LyricsState: Equatable {
     case none
@@ -56,7 +57,11 @@ final class NowPlayingCenter: NSObject, ObservableObject {
     }
     /// Set while the full view is open.
     var viewerOpen = false {
-        didSet { if viewerOpen != oldValue { activityChanged() } }
+        didSet {
+            guard viewerOpen != oldValue else { return }
+            activityChanged()
+            if viewerOpen { checkLiked(force: true) }
+        }
     }
     /// Set by the window manager while the widgets are hidden (Hide Widgets).
     var widgetsHidden = false {
@@ -85,9 +90,26 @@ final class NowPlayingCenter: NSObject, ObservableObject {
     @Published private(set) var canControl = false
     /// A short note when a button couldn't do its job, cleared after a few seconds.
     @Published private(set) var controlNote: String?
+    /// Whether the song showing is in Liked Songs: nil while that isn't known (not asked yet, or Decal may not ask).
+    @Published private(set) var liked: Bool?
+    /// The song last asked about, and when: a song is asked about again after half a minute.
+    private var likedChecked: (id: String, at: Date)?
+    private var checkingLiked = false
+    /// A check asked for while one was under way: made once that one is done (the song may have changed).
+    private var checkLikedAgain = false
+    /// Counts likes and unlikes: an answer asked for before the latest one is out of date.
+    private var likeChanges = 0
+    private static let log = Logger(subsystem: "dev.decal.Decal", category: "liked-songs")
+    /// A like or unlike on its way to Spotify (presses meanwhile are ignored).
+    private(set) var liking = false
+    /// Signing in again only to be allowed to like songs: the player keeps showing meanwhile.
+    private var addingPermission = false
+    /// The song to like (or unlike) once that sign-in is done.
+    private var pendingLike: (id: String, saved: Bool)?
     private var noteTimer: Timer?
     private var saverTimer: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var sleepObservers: [NSObjectProtocol] = []
     /// Asks of Spotify wait until this, so its servers have caught up with a button.
     private var settleUntil = Date.distantPast
     /// Counts button presses: an answer asked for before the latest press is out of date.
@@ -132,7 +154,18 @@ final class NowPlayingCenter: NSObject, ObservableObject {
     private struct Settings: Codable {
         var clientID: String
         var returnAddress: ReturnAddress?
+        var keepsLastSong: Bool?
     }
+
+    /// When nothing plays, the widget keeps showing the last song (paused, ready to play again) rather
+    /// than leaving the desktop.
+    @Published var keepsLastSong: Bool {
+        didSet { if keepsLastSong != oldValue { saveSettings() } }
+    }
+    /// How long a freshly opened Spotify gets before a button press is passed on (tried a few times).
+    var launchWait: TimeInterval = 1.5
+    private let lastSongURL: URL
+    private let lastArtURL: URL
 
     /// A sign-in waiting for its decal:// link.
     private struct PendingLink {
@@ -154,6 +187,9 @@ final class NowPlayingCenter: NSObject, ObservableObject {
         isSignedIn = tokens != nil
         _clientID = Published(initialValue: savedID)
         _returnAddress = Published(initialValue: saved?.returnAddress ?? .loopback)
+        _keepsLastSong = Published(initialValue: saved?.keepsLastSong ?? true)
+        lastSongURL = folder.appendingPathComponent("last-song.json")
+        lastArtURL = folder.appendingPathComponent("last-song-art.jpg")
         if savedID.isEmpty {
             status = .needsSetup
         } else {
@@ -175,14 +211,15 @@ final class NowPlayingCenter: NSObject, ObservableObject {
         refreshControlAvailability()
         // Nothing is asked of Spotify while the screens sleep or are locked (unless the screen saver shows).
         for (name, asleep) in [(NSWorkspace.screensDidSleepNotification, true), (NSWorkspace.screensDidWakeNotification, false)] {
-            workspaceObservers.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.screensAsleep = asleep
+            sleepObservers.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.screensSleepChanged(asleep: asleep)
             })
         }
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(screenLockAnnounced(_:)),
                                                             name: Notification.Name("com.apple.screenIsLocked"), object: nil)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(screenLockAnnounced(_:)),
                                                             name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+        if isSignedIn { restoreLastSong() }
     }
 
     @objc private func screenLockAnnounced(_ notification: Notification) {
@@ -191,11 +228,25 @@ final class NowPlayingCenter: NSObject, ObservableObject {
 
     /// (Also called by the self-test, which mustn't announce a lock to the whole Mac.)
     func screenLockChanged(locked: Bool) { screenLocked = locked }
+
+    /// (Also called by the self-test, which plays the screens going to sleep and waking.)
     func screensSleepChanged(asleep: Bool) { screensAsleep = asleep }
+
+    /// Stops listening to the real screens' sleep and lock (the self-test, which plays them itself, so the
+    /// Mac's display dozing off during a run doesn't pause it).
+    func stopFollowingScreens() {
+        for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
+            DistributedNotificationCenter.default().removeObserver(self, name: Notification.Name(name), object: nil)
+        }
+        sleepObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        sleepObservers = []
+        screensAsleep = false
+        screenLocked = false
+    }
 
     deinit {
         DistributedNotificationCenter.default().removeObserver(self)
-        workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        (workspaceObservers + sleepObservers).forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         timer?.invalidate()
         noteTimer?.invalidate()
         saverTimer?.invalidate()
@@ -204,7 +255,7 @@ final class NowPlayingCenter: NSObject, ObservableObject {
     /// Whether Now Playing widgets belong on the desktop: not while nothing is playing.
     var showsPlayer: Bool {
         switch status {
-        case .nothingPlaying: return false
+        case .nothingPlaying: return keepsLastSong
         case .offline: return playback != nil
         default: return true
         }
@@ -220,16 +271,23 @@ final class NowPlayingCenter: NSObject, ObservableObject {
 
     // MARK: Signing in
 
-    func signIn() {
+    func signIn() { startSignIn(quietly: false) }
+
+    /// `quietly`: signing in again while signed in, to let Decal like songs (and then like or unlike `liking`). The
+    /// player keeps showing, and only a failure is mentioned, in a note.
+    private func startSignIn(quietly: Bool, then liking: (id: String, saved: Bool)? = nil) {
         let id = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else {
             status = .needsSetup
             return
         }
+        // (A sign-in under way ends here, at once, with "cancelled".)
         receiver?.cancel()
         dropPendingLink()
+        addingPermission = quietly
+        pendingLike = liking
         let verifier = PKCE.makeVerifier(), state = PKCE.makeState()
-        status = .signingIn
+        if !quietly { status = .signingIn }
         if returnAddress == .appLink {
             // Spotify sends the browser to decal://spotify-callback, which macOS hands to Decal (receiveLink).
             let timeout = DispatchWorkItem { [weak self] in
@@ -309,6 +367,22 @@ final class NowPlayingCenter: NSObject, ObservableObject {
     }
 
     private func finishSignIn(_ result: Result<Void, SpotifyAuthError>) {
+        let quietly = addingPermission, song = pendingLike
+        addingPermission = false
+        pendingLike = nil
+        if quietly {
+            switch result {
+            case .success:
+                likedChecked = nil
+                if let like = song, playback?.id == like.id { setLiked(like.saved, song: like.id, afterAsking: true) }
+                refreshNow()
+            case .failure(.cancelled):
+                break
+            case .failure(let error):
+                note(error.message)
+            }
+            return
+        }
         switch result {
         case .success:
             isSignedIn = true
@@ -331,6 +405,7 @@ final class NowPlayingCenter: NSObject, ObservableObject {
         isSignedIn = false
         Task { await client.signOut() }
         show(nil)
+        forgetLastSong()
         status = clientID.trimmingCharacters(in: .whitespaces).isEmpty ? .needsSetup : .signedOut(nil)
     }
 
@@ -347,7 +422,8 @@ final class NowPlayingCenter: NSObject, ObservableObject {
     }
 
     private func saveSettings() {
-        let settings = Settings(clientID: clientID.trimmingCharacters(in: .whitespacesAndNewlines), returnAddress: returnAddress)
+        let settings = Settings(clientID: clientID.trimmingCharacters(in: .whitespacesAndNewlines), returnAddress: returnAddress,
+                                keepsLastSong: keepsLastSong)
         if let data = try? JSONEncoder().encode(settings) { try? data.write(to: settingsURL, options: .atomic) }
     }
 
@@ -414,6 +490,8 @@ final class NowPlayingCenter: NSObject, ObservableObject {
                                 progressMs: Int(((position ?? 0) * 1000).rounded()), isPlaying: state != "Paused", fetchedAt: Date())
             awaited = AwaitedSong(id: id, notID: nil, until: Date().addingTimeInterval(5))
             playback = song // the art stays until the new art arrives
+            if liked != nil { liked = nil }
+            checkLiked()
             if status != .playing && status != .offline { status = .playing }
             loadLyrics(for: song)
         }
@@ -428,6 +506,22 @@ final class NowPlayingCenter: NSObject, ObservableObject {
         if canControl != available { canControl = available }
     }
 
+    /// A player button pressed: on a widget, in the full view, or in a menu.
+    func press(_ button: PlayerButton) {
+        switch button {
+        case .previous: previous()
+        case .playPause: playPause()
+        case .next: next()
+        case .like: toggleLike()
+        }
+    }
+
+    /// What a player button is called now ("Pause", "Add to Liked Songs"…), and its symbol.
+    func label(for button: PlayerButton) -> String { button.label(playing: playback?.isPlaying ?? false, liked: liked == true) }
+    func symbol(for button: PlayerButton) -> String { button.symbol(playing: playback?.isPlaying ?? false, liked: liked == true) }
+    /// The buttons a menu offers now, in order: the heart only for a song that can be liked.
+    var menuButtons: [PlayerButton] { PlayerButton.menuOrder.filter { $0 != .like || canLike } }
+
     func playPause() { perform(.playPause) }
     func next() { perform(.next) }
     /// Back to the start of the song, or (in its first few seconds) to the one before, as Spotify does.
@@ -439,34 +533,183 @@ final class NowPlayingCenter: NSObject, ObservableObject {
     }
 
     func perform(_ wanted: PlayerCommand) {
-        guard isConnected, let shown = playback else { return }
+        guard isConnected else { return }
         var command = wanted
         let now = Date()
-        if command == .previous, shown.progress(at: now) > 3 { command = .seek(0) }
+        let idle = status == .nothingPlaying
+        // Nothing playing: any button starts it up again (with nothing remembered, from wherever Spotify left off).
+        if idle && (command == .playPause || playback == nil) { command = .play }
+        if command == .previous, let shown = playback, shown.progress(at: now) > 3 { command = .seek(0) }
         refreshControlAvailability()
-        guard remote.isAvailable else { return note(PlayerCommandFailure.notRunning.message) }
+        guard remote.isAvailable else { return openSpotifyThenSend(command) }
         // Show the change at once; Spotify confirms it in a moment.
-        switch command {
-        case .playPause: playback = shown.moved(to: shown.progress(at: now), playing: !shown.isPlaying, at: now)
-        case .seek(let seconds): playback = shown.moved(to: seconds, playing: shown.isPlaying, at: now)
-        case .next, .previous: break // the new song shows when Spotify says what it is
+        if let shown = playback {
+            switch command {
+            case .playPause: playback = shown.moved(to: shown.progress(at: now), playing: !shown.isPlaying, at: now)
+            case .play: playback = shown.moved(to: shown.progress(at: now), playing: true, at: now)
+            case .seek(let seconds): playback = shown.moved(to: seconds, playing: shown.isPlaying, at: now)
+            case .next, .previous: break // the new song shows when Spotify says what it is
+            }
         }
+        if command == .play && idle && playback != nil { status = .playing }
         presses += 1
         switch command {
         case .next, .previous:
             // Ask again soon, and keep asking until Spotify's servers have the new song.
             settleUntil = now.addingTimeInterval(0.3)
-            awaited = AwaitedSong(id: nil, notID: shown.id, until: now.addingTimeInterval(4))
+            awaited = AwaitedSong(id: nil, notID: playback?.id, until: now.addingTimeInterval(4))
         default:
             settleUntil = now.addingTimeInterval(1.0)
         }
+        // Runs twice when macOS asks the user first: with `.asking`, then with their answer's outcome.
         remote.send(command) { [weak self] failure in
             guard let self = self else { return }
             if let failure = failure {
                 self.note(failure.message)
                 self.settleUntil = .distantPast // put back what's true straight away
+            } else if self.controlNote == PlayerCommandFailure.asking.message {
+                self.clearNote()
             }
             self.refreshNow()
+        }
+    }
+
+    /// Opens the Spotify app and brings it forward (from the widget, when it has nothing to show yet).
+    func openSpotify() {
+        remote.openApp(activate: true) { [weak self] opened in
+            if opened { self?.refreshControlAvailability() } else { self?.note("Spotify isn't installed on this Mac.") }
+        }
+    }
+
+    /// A button pressed while the Spotify app is closed: open it (in the background) and, once it has
+    /// started, pass the press on. A just-opened Spotify needs a moment, so it's tried a few times.
+    private func openSpotifyThenSend(_ command: PlayerCommand) {
+        note("Opening Spotify…")
+        remote.openApp(activate: false) { [weak self] opened in
+            guard let self = self else { return }
+            guard opened else { return self.note("Spotify isn't installed on this Mac.") }
+            self.refreshControlAvailability()
+            DispatchQueue.main.asyncAfter(deadline: .now() + self.launchWait) { self.sendAfterOpening(command, triesLeft: 4) }
+        }
+    }
+
+    private func sendAfterOpening(_ command: PlayerCommand, triesLeft: Int) {
+        remote.send(command) { [weak self] failure in
+            guard let self = self else { return }
+            if let failure = failure, failure.isWorthRetrying, triesLeft > 1 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + self.launchWait) { self.sendAfterOpening(command, triesLeft: triesLeft - 1) }
+                return
+            }
+            if let failure = failure {
+                self.note(failure.message)
+            } else {
+                self.clearNote()
+            }
+            self.refreshControlAvailability()
+            self.settleUntil = Date().addingTimeInterval(0.6)
+            self.refreshNow()
+        }
+    }
+
+    // MARK: Liked Songs
+
+    /// Whether the song showing can go in Liked Songs: a Spotify song, not an episode, an ad or a file of your own.
+    var canLike: Bool { isConnected && playback?.kind == .track && playback?.id != nil }
+
+    /// The heart: puts the song showing in Liked Songs, or takes it out. With a sign-in from before Decal could like
+    /// songs, the user is first asked (in the browser) to let Decal do it.
+    func toggleLike() {
+        guard canLike, let id = playback?.id, !liking else { return }
+        liking = true
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            let allowed = await self.client.allows(SpotifyAuth.libraryScopes)
+            self.liking = false
+            guard self.playback?.id == id else { return } // the song changed meanwhile
+            let wanted = !(self.liked ?? false)
+            if allowed { self.setLiked(wanted, song: id) } else { self.askToLike(id, saved: wanted) }
+        }
+    }
+
+    /// Sign in again, which asks for Liked Songs too, then like (or unlike) the song. Pressing the heart again opens
+    /// the page again.
+    private func askToLike(_ id: String, saved: Bool) {
+        note("To like songs, allow it on the Spotify page that opened.")
+        startSignIn(quietly: true, then: (id, saved))
+    }
+
+    /// Shows the change at once, and puts it back if Spotify says no. `afterAsking`: the user has just allowed Liked
+    /// Songs, so Spotify still saying the sign-in can't is reported, not asked about again (round and round).
+    private func setLiked(_ saved: Bool, song id: String, afterAsking: Bool = false) {
+        liking = true
+        likeChanges += 1
+        let before = liked
+        if playback?.id == id { liked = saved }
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            do {
+                try await self.client.setSaved(["spotify:track:\(id)"], saved)
+                self.likedChecked = (id, Date())
+                self.liking = false
+            } catch {
+                self.liking = false
+                Self.log.error("Spotify didn't change Liked Songs: \(String(describing: error), privacy: .public)")
+                if self.playback?.id == id { self.liked = before }
+                if !afterAsking, case .forbidden(let reason)? = error as? SpotifyError, reason.lowercased().contains("scope") {
+                    self.askToLike(id, saved: saved) // Spotify says the sign-in can't do this after all
+                } else {
+                    self.note(Self.likeTrouble(error))
+                }
+            }
+        }
+    }
+
+    /// Asks Spotify whether the song showing is in Liked Songs: when it starts, then every half minute while it
+    /// shows (it may be liked in Spotify itself), or now when `force`.
+    private func checkLiked(force: Bool = false) {
+        guard canLike, let id = playback?.id, !liking, isSignedIn else { return }
+        if checkingLiked {
+            // Skipping quickly: ask about the song showing once the answer on its way is in.
+            checkLikedAgain = true
+            return
+        }
+        if !force, let last = likedChecked, last.id == id, Date().timeIntervalSince(last.at) < 30 { return }
+        checkingLiked = true
+        let changesBefore = likeChanges
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            defer {
+                self.checkingLiked = false
+                if self.checkLikedAgain {
+                    self.checkLikedAgain = false
+                    self.checkLiked()
+                }
+            }
+            guard await self.client.allows(SpotifyAuth.libraryScopes) else { return } // the heart stays unknown
+            self.likedChecked = (id, Date())
+            let saved: Bool?
+            do {
+                saved = try await self.client.areSaved(["spotify:track:\(id)"]).first
+            } catch {
+                Self.log.error("Couldn't ask Spotify about Liked Songs: \(String(describing: error), privacy: .public)")
+                return
+            }
+            if saved == nil { Self.log.error("Spotify's answer about Liked Songs wasn't a list of yes or no") }
+            // (Not after a like or unlike made meanwhile: this answer would undo it.)
+            guard let saved = saved, self.playback?.id == id, !self.liking, self.likeChanges == changesBefore,
+                  self.liked != saved else { return }
+            self.liked = saved
+        }
+    }
+
+    private static func likeTrouble(_ error: Error) -> String {
+        switch error as? SpotifyError {
+        case .forbidden(let reason)?: return reason.isEmpty ? "Spotify didn't let Decal change Liked Songs." : "Spotify refused: \(reason)"
+        case .rateLimited?: return "Spotify is busy. Try again in a moment."
+        case .signInEnded(let reason)?: return reason
+        case .server(let code)?: return "Spotify didn't respond (\(code)). Try again."
+        case .notSignedIn?: return "Sign in to Spotify first."
+        case .offline?, nil: return "Couldn't reach Spotify. Try again."
         }
     }
 
@@ -474,6 +717,11 @@ final class NowPlayingCenter: NSObject, ObservableObject {
         controlNote = text
         noteTimer?.invalidate()
         noteTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: false) { [weak self] _ in self?.controlNote = nil }
+    }
+
+    private func clearNote() {
+        noteTimer?.invalidate()
+        if controlNote != nil { controlNote = nil }
     }
 
     // MARK: The screen saver
@@ -550,7 +798,13 @@ final class NowPlayingCenter: NSObject, ObservableObject {
         switch outcome {
         case .success(.nothing):
             failures = 0
-            show(nil)
+            // The last song stays (paused) for the widget to show; an ad or a private session doesn't.
+            if let last = playback, last.kind == .track || last.kind == .episode {
+                if last.isPlaying { playback = last.moved(to: last.progress(at: Date()), playing: false) }
+                rememberLastSong()
+            } else {
+                show(nil)
+            }
             status = .nothingPlaying
             nextPollDelay = cadence.nothing * (announcing ? 3 : 1)
         case .success(.playing(let now)):
@@ -618,7 +872,11 @@ final class NowPlayingCenter: NSObject, ObservableObject {
         let sameSong = Self.sameSong(new, old)
         // A song first shown from the Spotify app's announcement gets its art once the servers name it.
         if !sameSong || new?.artworkURL != artworkShown { loadArtwork(new?.artworkURL, sameSong: sameSong) }
-        if !sameSong { loadLyrics(for: new) }
+        if !sameSong {
+            loadLyrics(for: new)
+            if liked != nil { liked = nil }
+        }
+        checkLiked()
     }
 
     /// The same song or episode, by Spotify's id when both have one.
@@ -654,10 +912,39 @@ final class NowPlayingCenter: NSObject, ObservableObject {
         }
     }
 
-    private func setArtwork(_ image: NSImage?) {
+    /// Shows `image` as the art, with its colors. New art is also kept on disk with the song, unless `remember` is off.
+    private func setArtwork(_ image: NSImage?, remember: Bool = true) {
         artwork = image
         wash = ArtPalette.wash(image)
         palette = image.map { ArtPalette.from($0) } ?? .fallback
+        if image != nil && remember { rememberLastSong() }
+    }
+
+    // MARK: The last song
+
+    /// Keeps the song showing (and its art) on disk, so after a restart the widget can show it while
+    /// nothing plays.
+    private func rememberLastSong() {
+        guard let song = playback, song.kind == .track || song.kind == .episode,
+              let data = try? JSONEncoder().encode(song.moved(to: song.progress(at: Date()), playing: false)) else { return }
+        try? data.write(to: lastSongURL, options: .atomic)
+        if let jpeg = artwork?.jpegData(quality: 0.88) { try? jpeg.write(to: lastArtURL, options: .atomic) }
+    }
+
+    private func forgetLastSong() {
+        try? FileManager.default.removeItem(at: lastSongURL)
+        try? FileManager.default.removeItem(at: lastArtURL)
+    }
+
+    /// At launch: the last song, paused, until Spotify says what's playing.
+    private func restoreLastSong() {
+        guard let data = try? Data(contentsOf: lastSongURL), let song = try? JSONDecoder().decode(Playback.self, from: data) else { return }
+        playback = song.moved(to: song.progress(at: Date()), playing: false)
+        if let picture = NSImage(contentsOf: lastArtURL), picture.isValid {
+            artworkShown = song.artworkURL
+            setArtwork(picture, remember: false) // it's the copy on disk
+        }
+        loadLyrics(for: playback)
     }
 
     private func loadLyrics(for playback: Playback?) {

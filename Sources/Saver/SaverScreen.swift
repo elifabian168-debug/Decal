@@ -31,7 +31,7 @@ struct SaverScreen: View {
         let t = date.timeIntervalSinceReferenceDate
         let drift = CGSize(width: 14 * scale * sin(t / 37), height: 10 * scale * cos(t / 53))
         return ZStack {
-            backdrop(size, playing: playing != nil, scale: scale)
+            backdrop(size, playing: playing != nil)
             Group {
                 if let song = playing, let lines = lyrics {
                     withLyrics(song, lines, size: size, date: date, scale: scale)
@@ -51,7 +51,7 @@ struct SaverScreen: View {
         .clipped()
     }
 
-    private func backdrop(_ size: CGSize, playing: Bool, scale: CGFloat) -> some View {
+    private func backdrop(_ size: CGSize, playing: Bool) -> some View {
         ZStack {
             LinearGradient(colors: playing ? [Color(nsColor: model.palette.backgroundTop), Color(nsColor: model.palette.backgroundBottom)]
                                            : [Self.idleTop, Self.idleBottom],

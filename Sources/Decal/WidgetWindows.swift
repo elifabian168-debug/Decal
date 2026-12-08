@@ -2,6 +2,17 @@ import AppKit
 import Combine
 import SwiftUI
 
+extension NSWindow {
+    /// See-through: only what its views draw shows, and no window shadow (a widget's panel sets its own, per widget).
+    /// Decal keeps its windows itself, so closing one doesn't release it.
+    func makeSeeThrough() {
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        isReleasedWhenClosed = false
+    }
+}
+
 /// A borderless, transparent window holding one widget. It never takes keyboard focus,
 /// so clicking a widget doesn't pull you out of the app you're in.
 final class WidgetPanel: NSPanel {
@@ -59,6 +70,33 @@ private struct ArrangeBar: View {
 
 /// A menu item that runs a closure. It can also say when it is available and what it is called
 /// right now ("Undo Move"); menus ask just before they open and before a shortcut runs.
+/// The apps hidden while arranging (so the widgets are seen on the bare desktop), and the app that was in
+/// front, to bring them back as they were afterward. Apps that were already hidden stay hidden.
+struct ClearedDesktop {
+    var hidden: [NSRunningApplication]
+    var front: NSRunningApplication?
+
+    static func hideOtherApps() -> ClearedDesktop {
+        let me = NSRunningApplication.current
+        let front = NSWorkspace.shared.frontmostApplication
+        let showing = NSWorkspace.shared.runningApplications.filter {
+            $0 != me && $0.activationPolicy == .regular && !$0.isHidden && !$0.isTerminated
+        }
+        showing.forEach { $0.hide() }
+        return ClearedDesktop(hidden: showing, front: front == me ? nil : front)
+    }
+
+    func bringBack() {
+        for app in hidden where !app.isTerminated { app.unhide() }
+        guard let front = front, !front.isTerminated else { return }
+        if #available(macOS 14.0, *) {
+            front.activate()
+        } else {
+            front.activate(options: [])
+        }
+    }
+}
+
 final class ActionMenuItem: NSMenuItem, NSMenuItemValidation {
     private let handler: () -> Void
     var isAvailable: (() -> Bool)?
@@ -108,6 +146,11 @@ final class WidgetWindowManager {
     private var leaving: Set<UUID> = []
     /// Whether to leave out the spring as widgets appear (Reduce Motion). Replaceable for the self-test.
     var reduceMotion: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    /// While arranging, other apps are hidden so the widgets are seen on the real desktop. These are
+    /// replaceable, so the self-test never hides your apps.
+    var clearDesktop: () -> ClearedDesktop = ClearedDesktop.hideOtherApps
+    var restoreDesktop: (ClearedDesktop) -> Void = { $0.bringBack() }
+    private var cleared: ClearedDesktop?
 
     // For the self-test:
     var arrangeCanvases: [ArrangeCanvasView] { canvases.map { $0.view } }
@@ -281,10 +324,8 @@ final class WidgetWindowManager {
         let panel = WidgetPanel(contentRect: widget.windowFrame,
                                 styleMask: [.borderless, .nonactivatingPanel],
                                 backing: .buffered, defer: false)
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
+        panel.makeSeeThrough()
         panel.hidesOnDeactivate = false // panels hide when their app is inactive unless told not to
-        panel.isReleasedWhenClosed = false
         panel.isMovable = false // moving is handled by Decal itself
         panel.animationBehavior = .none
         panel.isExcludedFromWindowsMenu = true
@@ -361,12 +402,7 @@ final class WidgetWindowManager {
     // MARK: Arrange mode
 
     private func canvas(for widget: Widget) -> ArrangeCanvas? {
-        let box = widget.boundingBox
-        func shared(_ canvas: ArrangeCanvas) -> CGFloat {
-            let overlap = box.intersection(canvas.view.screenFrame)
-            return overlap.isNull ? 0 : overlap.width * overlap.height
-        }
-        return canvases.max { shared($0) < shared($1) }
+        canvases.mostOverlapping(widget.boundingBox) { $0.view.screenFrame }
     }
 
     private func setArranging(_ on: Bool) {
@@ -376,6 +412,7 @@ final class WidgetWindowManager {
             if isHidden { store.isHidden = false } // arranging shows the widgets
             arriving.removeAll()
             leaving.removeAll()
+            cleared = clearDesktop() // the widgets on the real desktop, with other apps out of the way
             canvases = NSScreen.screens.map { ArrangeCanvas(screen: $0, store: store, manager: self) }
             canvases.forEach { $0.view.select(store.selection) }
             sync(store.widgets) // moves every widget's view onto a canvas and hides its own window
@@ -389,6 +426,8 @@ final class WidgetWindowManager {
             }
             canvases.forEach { $0.close() }
             canvases = []
+            if let apps = cleared { restoreDesktop(apps) } // the apps come back as they were
+            cleared = nil
             sync(store.widgets) // window frames and layers
             if !isHidden { for widget in store.widgets where belongsOnScreen(widget) { panels[widget.id]?.orderFrontRegardless() } }
             restack(store.widgets)
@@ -440,12 +479,9 @@ final class WidgetWindowManager {
                            width: size.width, height: size.height)
         let bar = KeyablePanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                                backing: .buffered, defer: false)
-        bar.isOpaque = false
-        bar.backgroundColor = .clear
-        bar.hasShadow = false
+        bar.makeSeeThrough()
         bar.level = .statusBar
         bar.hidesOnDeactivate = false
-        bar.isReleasedWhenClosed = false
         bar.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         host.frame = NSRect(origin: .zero, size: size)
         bar.contentView = host
@@ -501,7 +537,10 @@ final class WidgetWindowManager {
         guard !store.isArranging, let widget = store.widgets.first(where: { $0.id == id }) else { return }
         if widget.kind == .nowPlaying {
             // Connected: open the full view. Otherwise the Studio, where Spotify is set up.
-            return store.nowPlaying.isConnected ? openNowPlaying(from: id) : openStudio(selecting: id)
+            let center = store.nowPlaying
+            // Waiting for music with nothing to show yet: a click opens Spotify.
+            if center.status == .nothingPlaying && center.playback == nil { return center.openSpotify() }
+            return center.isConnected ? openNowPlaying(from: id) : openStudio(selecting: id)
         }
         // A widget with no action yet opens its editor, so a fresh widget is never a dead end.
         guard widget.action.kind != .none else { return openStudio(selecting: id) }
@@ -526,7 +565,8 @@ final class WidgetWindowManager {
         var screen: NSScreen?
         if let id = id, let widget = store.widgets.first(where: { $0.id == id }) {
             let content = WidgetView.playerContentRect(of: widget)
-            let square = NowPlayingTile.Layout(size: content.size, hasLength: (store.nowPlaying.playback?.durationMs ?? 0) > 0).art // from the top left
+            let square = NowPlayingTile.Layout(size: content.size, hasLength: (store.nowPlaying.playback?.durationMs ?? 0) > 0,
+                                               likeable: store.nowPlaying.canLike).art // from the top left
             art = CGRect(x: content.minX + square.minX, y: content.maxY - square.maxY, width: square.width, height: square.height)
             let middle = CGPoint(x: widget.frame.midX, y: widget.frame.midY)
             screen = NSScreen.screens.first { $0.frame.contains(middle) }
@@ -569,11 +609,11 @@ final class WidgetWindowManager {
         }
         if !several, let widget = store.widgets.first(where: { $0.id == id }), widget.kind == .nowPlaying {
             _ = add(store.nowPlaying.isConnected ? "Open Now Playing" : "Set Up Spotify…") { [weak self] in self?.runAction(for: id) }
-            if store.nowPlaying.isConnected, let playing = store.nowPlaying.playback {
-                let center = store.nowPlaying
-                _ = add(playing.isPlaying ? "Pause" : "Play") { center.playPause() }
-                _ = add("Next") { center.next() }
-                _ = add("Previous") { center.previous() }
+            let center = store.nowPlaying
+            if center.isConnected, center.playback != nil {
+                for button in center.menuButtons {
+                    _ = add(center.label(for: button)) { center.press(button) }
+                }
             }
             _ = add("Spotify Settings…") { [weak self] in self?.openStudio(selecting: id) }
         } else if !several, let widget = store.widgets.first(where: { $0.id == id }) {

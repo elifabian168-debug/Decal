@@ -1,6 +1,5 @@
 import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// Holds the picture. It is its own class so the picture is re-laid out whenever its size changes,
 /// including when a glass tile (which owns this view's frame) resizes it.
@@ -124,7 +123,6 @@ final class WidgetView: NSView {
     /// The words now showing, with live words filled in ("" when there are none).
     var shownText: String { textView.isHidden ? "" : textView.string }
     var shownImage: NSImage? { imageView.image }
-    var isAnimating: Bool { imageView.animates }
 
     init(widget: Widget, store: WidgetStore) {
         self.widget = widget
@@ -539,13 +537,16 @@ final class WidgetView: NSView {
     /// The player's layout, and where `point` (in this view) falls in its contents (from their top left),
     /// on a Now Playing widget showing a song.
     func playerPoint(_ point: NSPoint) -> (layout: NowPlayingTile.Layout, point: CGPoint)? {
-        guard widget.kind == .nowPlaying, let host = playerHost, !store.isArranging,
-              store.nowPlaying.isConnected, let playback = store.nowPlaying.playback else { return nil }
+        let center = store.nowPlaying
+        // A song, or (nothing playing, nothing remembered) the player waiting to start Spotify.
+        guard widget.kind == .nowPlaying, let host = playerHost, !store.isArranging, center.isConnected,
+              center.playback != nil || center.status == .nothingPlaying else { return nil }
         var local = host.convert(point, from: self)
         if !host.isFlipped { local.y = host.bounds.height - local.y }
         let inner = NowPlayingTile.innerPadding(ownBackground: !widget.style.isTile)
         let size = CGSize(width: max(0, host.bounds.width - 2 * inner), height: max(0, host.bounds.height - 2 * inner))
-        return (NowPlayingTile.Layout(size: size, hasLength: playback.durationMs > 0), CGPoint(x: local.x - inner, y: local.y - inner))
+        let layout = NowPlayingTile.Layout(size: size, hasLength: (center.playback?.durationMs ?? 0) > 0, likeable: center.canLike)
+        return (layout, CGPoint(x: local.x - inner, y: local.y - inner))
     }
 
     /// Where the player's contents sit in this view (for the self-test to aim at its buttons).
@@ -553,15 +554,6 @@ final class WidgetView: NSView {
         guard let host = playerHost else { return nil }
         let inner = NowPlayingTile.innerPadding(ownBackground: !widget.style.isTile)
         return convert(host.bounds, from: host).insetBy(dx: inner, dy: inner)
-    }
-
-    private func perform(_ button: PlayerButton) {
-        let center = store.nowPlaying
-        switch button {
-        case .previous: center.previous()
-        case .playPause: center.playPause()
-        case .next: center.next()
-        }
     }
 
     /// Brief "pressed in" feedback on the picture.
@@ -654,7 +646,7 @@ final class WidgetView: NSView {
         case .control(let button):
             let hit = playerPoint(convert(event.locationInWindow, from: nil))
             playerInteraction.pressed = nil
-            if hit.flatMap({ $0.layout.button(at: $0.point) }) == button { perform(button) }
+            if hit.flatMap({ $0.layout.button(at: $0.point) }) == button { store.nowPlaying.press(button) }
         case .scrub:
             let hit = playerPoint(convert(event.locationInWindow, from: nil))
             let spot = hit.flatMap { $0.layout.barFraction(following: $0.point) } ?? playerInteraction.scrub
@@ -689,13 +681,11 @@ final class WidgetView: NSView {
 
     /// A Now Playing widget also offers its buttons (VoiceOver's Actions menu).
     override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
-        guard widget.kind == .nowPlaying, let playing = store.nowPlaying.playback else { return nil }
         let center = store.nowPlaying
-        return [
-            NSAccessibilityCustomAction(name: playing.isPlaying ? "Pause" : "Play") { center.playPause(); return true },
-            NSAccessibilityCustomAction(name: "Next") { center.next(); return true },
-            NSAccessibilityCustomAction(name: "Previous") { center.previous(); return true },
-        ]
+        guard widget.kind == .nowPlaying, center.playback != nil else { return nil }
+        return center.menuButtons.map { button in
+            NSAccessibilityCustomAction(name: center.label(for: button)) { center.press(button); return true }
+        }
     }
 
     override func accessibilityPerformPress() -> Bool {

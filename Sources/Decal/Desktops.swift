@@ -1,249 +1,306 @@
 import AppKit
+import os
 
-/// The desktops (Spaces) macOS keeps, as the Dock lists them in its preferences (com.apple.spaces). Decal only
-/// ever reads this list, and never uses the window server's private calls.
-struct DesktopSnapshot: Equatable {
-    struct Display: Equatable {
-        /// "Main", or the display's own ID when displays have separate desktops.
-        var id: String
-        /// The uuids of its ordinary desktops, in order. Full-screen apps' spaces are left out.
-        var desktops: [String]
-        /// The desktop showing on it, if that is an ordinary desktop.
-        var current: String?
-        /// True while a full-screen app is showing on it.
-        var currentIsFullScreen: Bool
-    }
-
-    var displays: [Display]
-
-    func display(_ id: String) -> Display? { displays.first { $0.id == id } }
-
-    /// The ordinary desktop showing on each display.
-    var showing: [DesktopID] {
-        displays.compactMap { display in display.current.map { DesktopID(display: display.id, uuid: $0) } }
-    }
-
-    /// "2" for the second desktop of its display, nil if it isn't in the list.
-    func number(of desktop: DesktopID) -> Int? {
-        display(desktop.display)?.desktops.firstIndex(of: desktop.uuid).map { $0 + 1 }
-    }
-}
-
-enum DesktopList {
-    /// Reads the Dock's list through the preferences system (read only). Nil if it can't be read or
-    /// isn't in the expected form.
-    static func read() -> DesktopSnapshot? {
-        parse(CFPreferencesCopyAppValue("SpacesDisplayConfiguration" as CFString, "com.apple.spaces" as CFString))
-    }
-
-    /// The list's form, as found on macOS 26: Management Data › Monitors › [Display Identifier, Current Space,
-    /// Spaces › [uuid, type]], where type 0 is an ordinary desktop and other types are full-screen apps. A display
-    /// that isn't connected keeps only a "Collapsed Space", and is left out.
-    static func parse(_ value: Any?) -> DesktopSnapshot? {
-        guard let configuration = value as? [String: Any],
-              let management = configuration["Management Data"] as? [String: Any],
-              let monitors = management["Monitors"] as? [[String: Any]] else { return nil }
-        func type(_ space: [String: Any]) -> Int { (space["type"] as? NSNumber)?.intValue ?? -1 }
-        var displays: [DesktopSnapshot.Display] = []
-        for monitor in monitors {
-            guard let id = monitor["Display Identifier"] as? String,
-                  let spaces = monitor["Spaces"] as? [[String: Any]], !spaces.isEmpty else { continue }
-            let desktops = spaces.filter { type($0) == 0 }.compactMap { $0["uuid"] as? String }
-            let current = monitor["Current Space"] as? [String: Any]
-            let currentType = current.map(type)
-            displays.append(DesktopSnapshot.Display(
-                id: id, desktops: desktops,
-                current: currentType == 0 ? current?["uuid"] as? String : nil,
-                currentIsFullScreen: currentType.map { $0 != 0 } ?? false))
-        }
-        return displays.isEmpty ? nil : DesktopSnapshot(displays: displays)
-    }
-
-    /// The display ID the Dock's list uses for a screen: its own ID when listed, else "Main" for the screen
-    /// with the menu bar (which is how a single display, or shared desktops, are listed).
-    static func displayID(for screen: NSScreen?, in snapshot: DesktopSnapshot) -> String? {
-        guard let screen = screen else { return snapshot.displays.first?.id }
-        if let number = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value,
-           let uuid = CGDisplayCreateUUIDFromDisplayID(number)?.takeRetainedValue(),
-           let text = CFUUIDCreateString(nil, uuid) as String?,
-           snapshot.display(text) != nil {
-            return text
-        }
-        if screen == NSScreen.screens.first, snapshot.display("Main") != nil { return "Main" }
-        return snapshot.displays.count == 1 ? snapshot.displays[0].id : nil
-    }
-}
-
-/// When the Dock's list can't be read: tiny invisible windows, one per desktop visited, tell desktops apart
-/// for the rest of the session (a window stays on the desktop it was put on, and macOS says whether it is on
-/// the desktop showing). They don't survive a restart, which is why Decal then asks again.
+/// Desktop marks: one tiny invisible window on each desktop (Space) Decal has seen. A window stays on the desktop
+/// it was put on, and macOS says whether it's on the desktop showing, which tells desktops apart without the window
+/// server's private calls.
+///
+/// (Decal used to read the Dock's own list of desktops, in com.apple.spaces. On macOS 27 that list isn't kept
+/// current as you switch desktops, and macOS doesn't reliably announce the switch to an app like Decal, so neither
+/// can be relied on: checked on 2026-12-03 by swiping between two desktops.)
+///
+/// Marks don't survive a restart. Then a desktop is recognized by its wallpaper (Decal put it there), and asked
+/// about only when that can't tell.
+///
+/// A new window doesn't always land on the desktop showing: when Decal is assigned to a desktop in the Dock (Options ›
+/// Assign To), macOS puts every new Decal window on that desktop. Then marks can't be made anywhere else; see
+/// `DesktopTracker.check`. (Found on 2026-12-07: assigned to desktop 1, Decal made three marks a second on desktop 2,
+/// each landing on desktop 1, and kept the window server busy.)
 final class DesktopMarkers {
-    private var marks: [(window: NSWindow, layout: UUID?)] = []
+    struct Mark: Equatable {
+        let id: Int
+        /// The screen it's on: with separate desktops per display, each display's desktops are marked apart.
+        let screen: String
+        /// The layout this desktop has of its own; nil for a desktop that shows the layout for all desktops.
+        var layout: UUID?
+    }
 
-    /// Which mark is on the desktop showing, if this desktop has been marked. Replaceable for the self-test.
-    lazy var markShowing: () -> Int? = { [unowned self] in self.marks.firstIndex { $0.window.isOnActiveSpace } }
+    private(set) var marks: [Mark] = []
+    private var windows: [Int: NSWindow] = [:]
+    private var nextID = 1
 
-    func layout(at index: Int) -> UUID? { index < marks.count ? marks[index].layout : nil }
+    /// Makes a mark's window on the desktop showing, on a screen. Replaceable: the self-test makes none.
+    var makeWindow: (String) -> NSWindow? = { DesktopMarkers.window(on: $0) }
+    /// Whether a mark is on the desktop showing. Replaceable, so the self-test can play macOS.
+    lazy var isShowing: (Mark) -> Bool = { [unowned self] mark in self.windows[mark.id]?.isOnActiveSpace ?? false }
+    /// Told about each new mark (the self-test notes which pretend desktop it went on).
+    var onCreate: ((Mark) -> Void)?
 
-    /// Marks the desktop showing (or re-marks it) as having this layout of its own (nil: none).
+    func showing(on screen: String) -> [Mark] { marks.filter { $0.screen == screen && isShowing($0) } }
+    func hasMark(for layout: UUID) -> Bool { marks.contains { $0.layout == layout } }
+
+    /// Marks the desktop showing on `screen`, as having `layout` of its own (nil: none).
     @discardableResult
-    func mark(layout: UUID?) -> Int {
-        if let index = markShowing() {
-            marks[index].layout = layout
-            return index
-        }
-        let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1),
-                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = false
-        window.ignoresMouseEvents = true
-        window.alphaValue = 0.01 // nothing to see, but still a window on this desktop
-        window.collectionBehavior = [.stationary, .ignoresCycle]
-        window.isReleasedWhenClosed = false
-        window.orderFrontRegardless()
-        marks.append((window, layout))
-        return marks.count - 1
+    func mark(layout: UUID?, on screen: String) -> Mark {
+        let mark = Mark(id: nextID, screen: screen, layout: layout)
+        nextID += 1
+        windows[mark.id] = makeWindow(screen)
+        marks.append(mark)
+        onCreate?(mark)
+        return mark
+    }
+
+    func setLayout(_ layout: UUID?, of id: Int) {
+        if let index = marks.firstIndex(where: { $0.id == id }) { marks[index].layout = layout }
+    }
+
+    func remove(_ id: Int) {
+        windows.removeValue(forKey: id)?.close()
+        marks.removeAll { $0.id == id }
     }
 
     /// Forgets a layout everywhere (it was deleted, or now shows on all desktops).
     func forget(_ layout: UUID) {
         for index in marks.indices where marks[index].layout == layout { marks[index].layout = nil }
     }
+
+    /// A window too small and faint to see, on the desktop showing on `screen`, that stays on that desktop.
+    static func window(on screen: String) -> NSWindow? {
+        let frame = (DesktopTracker.screen(for: screen) ?? NSScreen.screens.first)?.frame ?? .zero
+        let window = NSWindow(contentRect: NSRect(x: frame.minX, y: frame.minY, width: 1, height: 1),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.makeSeeThrough()
+        window.ignoresMouseEvents = true
+        window.alphaValue = 0.01 // nothing to see, but still a window on this desktop
+        window.collectionBehavior = [.ignoresCycle]
+        window.isExcludedFromWindowsMenu = true
+        // Decal hides itself after the full view closes; a hidden mark would make this desktop look unmarked.
+        window.canHide = false
+        window.orderFrontRegardless()
+        return window
+    }
 }
 
-/// Follows which desktop is showing: when macOS announces a desktop change, puts on that desktop's own layout,
-/// or the layout for all desktops (with its wallpaper put on this desktop too). Full-screen apps are ignored.
+/// Follows which desktop is showing, and puts on its layout: the desktop's own, or else the layout for all
+/// desktops, with that layout's wallpaper put on this desktop too (macOS keeps a wallpaper per desktop).
+/// Full-screen apps are ignored. It looks a few times a second (a look costs next to nothing), and also when
+/// macOS announces a desktop change, if it does.
 final class DesktopTracker {
-    enum Place: Equatable {
-        case desktop(DesktopID)
-        case fullScreen
-        /// The Dock's list can't be read.
-        case unknown
-    }
-
     private weak var store: WidgetStore?
-    private(set) var lastSnapshot: DesktopSnapshot?
-    private var observer: NSObjectProtocol?
-    private var pending: DispatchWorkItem?
     let markers = DesktopMarkers()
+    private var observers: [NSObjectProtocol] = []
+    private var timer: Timer?
+    /// What showed at the last look ("screen: marks"), so Decal acts only on a change.
+    private var lastLook: String?
+    private var screensAsleep = false
 
-    /// Reads the Dock's desktop list. Replaceable, so the self-test can play the Dock.
-    var read: () -> DesktopSnapshot? = { DesktopList.read() }
-    /// The display the pointer is on, to choose between displays that changed together. Replaceable.
-    var pointerDisplay: (DesktopSnapshot) -> String? = { snapshot in
-        let pointer = NSEvent.mouseLocation
-        return DesktopList.displayID(for: NSScreen.screens.first { $0.frame.contains(pointer) }, in: snapshot)
-    }
-    /// Asks which layout goes with a desktop Decal can't identify (nil: the layout for all desktops). Replaceable.
-    var ask: ([Layout]) -> UUID? = { DesktopTracker.askWhichLayout($0) }
-    /// Whether a full-screen app is showing; used only when the list can't be read. Replaceable.
+    /// Which screen's desktop decides the layout: the one with the pointer when displays have separate desktops,
+    /// else the main one. Replaceable.
+    var screenKey: () -> String = { DesktopTracker.decidingScreen() }
+    /// Whether a full-screen app is showing (then there's no desktop to mark). Replaceable.
     var fullScreenAppShowing: () -> Bool = { DesktopTracker.frontAppIsFullScreen() }
-    /// The Dock may update its list just after announcing a change: how long to wait between looks.
-    var retryDelays: [TimeInterval] = [0.05, 0.1, 0.2, 0.3, 0.5, 0.8]
+    /// The wallpaper on the desktop showing, to recognize a desktop after a restart. Replaceable.
+    var wallpaperShowing: () -> String? = { WidgetStore.readWallpaper()?.standardizedFileURL.path }
+    /// Asks which layout goes with a desktop Decal can't recognize (nil: the layout for all desktops). Replaceable.
+    var ask: ([Layout]) -> UUID? = { DesktopTracker.askWhichLayout($0) }
+    /// Whether Decal is assigned to a desktop (or to all of them) in the Dock. Replaceable.
+    var assignedInDock: () -> Bool = { DesktopTracker.isAssignedInDock() }
+    /// Seconds between looks.
+    var interval: TimeInterval = 0.5
+    /// How long a new mark's window gets to land on the desktop showing before it's judged. Replaceable.
+    var landingTime: TimeInterval = 0.8
+    var now: () -> Date = { Date() }
+    /// A mark just made, not yet seen on the desktop showing, and the look it was made at.
+    private var newMark: (id: Int, at: Date, look: String?)?
+    /// No more marks than this, whatever happens (a desktop each, with plenty to spare).
+    static let maxMarks = 32
+    private static let log = Logger(subsystem: "dev.decal.Decal", category: "desktops")
 
     init(store: WidgetStore) {
         self.store = store
     }
 
     deinit {
-        if let observer = observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        timer?.invalidate()
+        observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        DistributedNotificationCenter.default().removeObserver(self)
     }
 
     /// Starts following desktop changes, and puts on the layout of the desktop showing now (leaving the wallpaper).
-    /// The self-test passes `observing: false` and announces changes itself.
+    /// The self-test passes `observing: false` and looks itself.
     func start(observing: Bool = true) {
-        if observing && observer == nil {
-            observer = NSWorkspace.shared.notificationCenter.addObserver(
-                forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
-            ) { [weak self] _ in self?.desktopChanged() }
+        if observing && timer == nil {
+            let workspace = NSWorkspace.shared.notificationCenter
+            observers.append(workspace.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil,
+                                                   queue: .main) { [weak self] _ in self?.check() })
+            for (name, asleep) in [(NSWorkspace.screensDidSleepNotification, true), (NSWorkspace.screensDidWakeNotification, false)] {
+                observers.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    self?.screensAsleep = asleep
+                    if !asleep { self?.check() }
+                })
+            }
+            let ticker = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.check() }
+            ticker.tolerance = interval / 3
+            RunLoop.main.add(ticker, forMode: .common)
+            timer = ticker
         }
-        guard let snapshot = read() else { return }
-        lastSnapshot = snapshot
-        store?.forgetDeletedDesktops(snapshot)
-        if let here = choose(snapshot.showing, in: snapshot) { store?.arrived(at: here, reapplyWallpaper: false) }
+        check(arriving: false)
     }
 
-    /// Where "this desktop" is for a window on `screen`.
-    func place(on screen: NSScreen?) -> Place {
-        guard let snapshot = read() else { return fullScreenAppShowing() ? .fullScreen : .unknown }
-        lastSnapshot = lastSnapshot ?? snapshot
-        guard let id = DesktopList.displayID(for: screen, in: snapshot), let display = snapshot.display(id) else { return .unknown }
-        if let current = display.current { return .desktop(DesktopID(display: id, uuid: current)) }
-        return display.currentIsFullScreen ? .fullScreen : .unknown
-    }
-
-    /// "Desktop 2", or "Desktop 2 on the second display" with several displays; nil if it isn't in the list now.
-    func label(for desktop: DesktopID) -> String? {
-        guard let snapshot = lastSnapshot ?? read(), let number = snapshot.number(of: desktop) else { return nil }
-        guard snapshot.displays.count > 1, let index = snapshot.displays.firstIndex(where: { $0.id == desktop.display }) else {
-            return "Desktop \(number)"
+    /// Looks which desktop is showing, and puts its layout on if that changed. `arriving` false (at launch) leaves
+    /// the wallpaper as it is.
+    func check(arriving: Bool = true) {
+        guard let store = store, !screensAsleep else { return }
+        let screen = screenKey()
+        var here = markers.showing(on: screen)
+        if let made = newMark {
+            if here.contains(where: { $0.id == made.id }) {
+                newMark = nil
+                if here.count == 1 && lastLook == made.look {
+                    lastLook = Self.describe(screen, here) // it landed, on the desktop it was made for, still showing
+                    return
+                }
+                if here.count > 1 {
+                    // It turned up on a desktop that has a mark of its own: not the one it was made for.
+                    Self.log.notice("A new desktop mark turned up on a desktop that has one")
+                    markers.remove(made.id)
+                    here = markers.showing(on: screen)
+                }
+            } else if here.isEmpty {
+                if now().timeIntervalSince(made.at) < landingTime { return } // macOS shows a new window a moment after it's made
+                newMark = nil
+                if assignedInDock() {
+                    // Decal is assigned to a desktop in the Dock, so the mark went there, not here: no use, and wrong there.
+                    Self.log.notice("A new desktop mark landed on another desktop: Decal is assigned to a desktop in the Dock")
+                    markers.remove(made.id)
+                } else {
+                    lastLook = nil // it's on the desktop just left, so this is another one: look at it afresh
+                }
+            }
         }
-        let ordinals = ["first", "second", "third", "fourth", "fifth"]
-        return "Desktop \(number) on the \(index < ordinals.count ? ordinals[index] : "other") display"
-    }
-
-    /// macOS announced a desktop change.
-    func desktopChanged() {
-        pending?.cancel()
-        look(attempt: 0)
-    }
-
-    private func look(attempt: Int) {
-        guard let snapshot = read() else { return unidentifiedDesktopShowing() }
-        let arrivals = Self.arrivals(from: lastSnapshot, to: snapshot)
-        let wentFullScreen = snapshot.displays.contains { display in
-            display.currentIsFullScreen && !(lastSnapshot?.display(display.id)?.currentIsFullScreen ?? false)
+        guard Self.describe(screen, here) != lastLook else { return }
+        // A full-screen app has no desktop to mark (looked at again next time).
+        if here.isEmpty && fullScreenAppShowing() { return }
+        if here.count > 1 {
+            // Two marks on one desktop: a desktop was deleted, and macOS moved its windows (and its mark) here.
+            // The deleted desktop's layout shows on all desktops again; this desktop keeps its own mark.
+            let keep = here.first { $0.layout == nil } ?? here[0]
+            for mark in here where mark.id != keep.id {
+                if let layout = mark.layout, layout != keep.layout { store.setShowOn(.allDesktops, for: layout) }
+                markers.remove(mark.id)
+            }
+            here = markers.showing(on: screen)
         }
-        if arrivals.isEmpty && !wentFullScreen && attempt < retryDelays.count {
-            let work = DispatchWorkItem { [weak self] in self?.look(attempt: attempt + 1) }
-            pending = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + retryDelays[attempt], execute: work)
+        let own: UUID?
+        if let mark = here.first {
+            own = mark.layout
+        } else {
+            own = recognize() // a desktop not seen since Decal started
+            makeMark(layout: own, on: screen)
+        }
+        // (Not counting a mark just made: macOS says a new window is on the desktop showing before it really is.)
+        lastLook = Self.describe(screen, here)
+        if newMark != nil && newMark?.look == nil { newMark?.look = lastLook }
+        store.arrived(ownLayout: own, reapplyWallpaper: arriving)
+    }
+
+    private func makeMark(layout: UUID?, on screen: String) {
+        guard markers.marks.count < Self.maxMarks else {
+            Self.log.error("Not marking another desktop: \(Self.maxMarks) marks already")
             return
         }
-        lastSnapshot = snapshot
-        store?.forgetDeletedDesktops(snapshot)
-        // A full-screen app, or no change to an ordinary desktop: nothing to do.
-        guard let here = choose(arrivals, in: snapshot) else { return }
-        store?.arrived(at: here)
+        newMark = (markers.mark(layout: layout, on: screen).id, now(), nil) // its look is filled in by the caller
     }
 
-    /// The ordinary desktops that have just come up, on whichever displays changed.
-    static func arrivals(from old: DesktopSnapshot?, to new: DesktopSnapshot) -> [DesktopID] {
-        new.displays.compactMap { display in
-            guard let current = display.current else { return nil }
-            if let before = old?.display(display.id), before.current == current { return nil }
-            return DesktopID(display: display.id, uuid: current)
+    /// "Only this desktop": the desktop showing becomes this layout's own, and only it (a desktop has at most one
+    /// layout of its own, and a layout one desktop). False when this desktop can't be marked: Decal is assigned to
+    /// another desktop in the Dock.
+    @discardableResult
+    func claim(_ layout: UUID) -> Bool {
+        guard let store = store else { return false }
+        let screen = screenKey()
+        // (A mark just made counts: it was made for the desktop showing. Unless Decal is assigned to a desktop in the
+        // Dock: then it may have landed on that one instead.)
+        let here = markers.showing(on: screen)
+        let seen = here.filter { $0.id != newMark?.id }
+        if seen.isEmpty && assignedInDock() { return false }
+        for mark in markers.marks where mark.layout == layout { markers.setLayout(nil, of: mark.id) }
+        if let mark = here.first {
+            if let other = mark.layout, other != layout { store.setShowOn(.allDesktops, for: other) }
+            markers.setLayout(layout, of: mark.id)
+        } else {
+            makeMark(layout: layout, on: screen)
         }
+        lastLook = Self.describe(screen, seen)
+        if newMark != nil && newMark?.look == nil { newMark?.look = lastLook }
+        return true
     }
 
-    /// With separate desktops per display, a change shows on one display: prefer the one the pointer is on.
-    private func choose(_ candidates: [DesktopID], in snapshot: DesktopSnapshot) -> DesktopID? {
-        guard candidates.count > 1 else { return candidates.first }
-        let pointer = pointerDisplay(snapshot)
-        return candidates.first { $0.display == pointer } ?? candidates.first { $0.display == "Main" } ?? candidates.first
-    }
-
-    // MARK: When the list can't be read
-
-    /// Recognizes the desktop by its mark from earlier this session, or asks once which layout goes with it.
-    private func unidentifiedDesktopShowing() {
-        guard let store = store, !fullScreenAppShowing() else { return }
-        if let index = markers.markShowing() {
-            store.arrived(ownLayout: markers.layout(at: index))
-            return
+    /// Which layout a desktop not seen since Decal started has of its own. Its wallpaper usually tells (Decal put
+    /// it there); Decal asks only when it can't: for a layout without a wallpaper of its own.
+    private func recognize() -> UUID? {
+        guard let store = store else { return nil }
+        let unplaced = store.layouts.filter { $0.showOn == .oneDesktop && !markers.hasMark(for: $0.id) }
+        guard !unplaced.isEmpty else { return nil }
+        let showing = wallpaperShowing()
+        let general = store.generalLayoutID().flatMap { id in store.layouts.first { $0.id == id } }.flatMap { store.wallpaperPath(of: $0) }
+        let matches = unplaced.filter { showing != nil && store.wallpaperPath(of: $0) == showing }
+        if matches.count == 1 { return matches[0].id }
+        // Assigned to a desktop in the Dock, Decal can't mark this one, so it would ask on every visit: it doesn't.
+        guard !assignedInDock() else { return nil }
+        let unclear = matches.count > 1 ? matches : unplaced.filter { layout in
+            let path = store.wallpaperPath(of: layout)
+            return path == nil || path == general
         }
-        let choices = store.layouts.filter { $0.showOn.isOneDesktop }
-        let chosen = choices.isEmpty ? nil : ask(choices)
-        markers.mark(layout: chosen)
-        store.arrived(ownLayout: chosen)
+        return unclear.isEmpty ? nil : ask(unclear)
     }
+
+    private static func describe(_ screen: String, _ marks: [DesktopMarkers.Mark]) -> String {
+        screen + ":" + marks.map { String($0.id) }.sorted().joined(separator: ",")
+    }
+
+    // MARK: Screens
+
+    /// "Main", or with separate desktops per display, the display with the pointer.
+    static func decidingScreen() -> String {
+        guard NSScreen.screensHaveSeparateSpaces, NSScreen.screens.count > 1 else { return "Main" }
+        let pointer = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }), screen != NSScreen.screens.first else {
+            return "Main"
+        }
+        return key(of: screen)
+    }
+
+    static func key(of screen: NSScreen) -> String {
+        guard let number = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value,
+              let uuid = CGDisplayCreateUUIDFromDisplayID(number)?.takeRetainedValue(),
+              let text = CFUUIDCreateString(nil, uuid) as String? else { return "Main" }
+        return text
+    }
+
+    static func screen(for key: String) -> NSScreen? {
+        key == "Main" ? NSScreen.screens.first : NSScreen.screens.first { Self.key(of: $0) == key }
+    }
+
+    // MARK: Asking, full-screen apps, and the Dock
+
+    /// Whether Decal is assigned to a desktop, or to all of them, in the Dock (right-click its icon › Options ›
+    /// Assign To). macOS then puts all of Decal's new windows there, so desktops can't be marked apart. Read from the
+    /// Dock's own settings (com.apple.spaces), never changed.
+    static func isAssignedInDock() -> Bool {
+        let bindings = CFPreferencesCopyAppValue("app-bindings" as CFString, "com.apple.spaces" as CFString) as? [String: Any]
+        return bindings?[(Bundle.main.bundleIdentifier ?? "dev.decal.Decal").lowercased()] != nil
+    }
+
+    /// What to do about it.
+    static let dockAssignmentAdvice = "Decal is assigned to a desktop in the Dock, so it can't tell your desktops apart. Open the Studio so "
+        + "Decal shows in the Dock, right-click its icon, and choose Options › Assign To › None."
 
     static func askWhichLayout(_ choices: [Layout]) -> UUID? {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Which layout goes with this desktop?"
-        alert.informativeText = "Decal can't read macOS's list of desktops, so it asks once on each desktop after a restart."
+        alert.informativeText = "Decal can't tell this desktop apart after a restart, so it asks once."
         let menu = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 280, height: 26), pullsDown: false)
         menu.addItem(withTitle: "None: the layout for all desktops")
         choices.forEach { menu.addItem(withTitle: $0.name) }

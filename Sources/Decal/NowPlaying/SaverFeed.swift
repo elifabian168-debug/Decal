@@ -81,9 +81,7 @@ final class SaverFeed {
         let name = "art-\(digest).jpg"
         let url = folder.appendingPathComponent(name)
         if !FileManager.default.fileExists(atPath: url.path) {
-            guard let picture = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-                  let data = NSBitmapImageRep(cgImage: picture).representation(using: .jpeg, properties: [.compressionFactor: 0.9])
-            else { return nil }
+            guard let data = image.jpegData(quality: 0.9) else { return nil }
             try? data.write(to: url, options: .atomic)
         }
         removeArtwork(except: name)

@@ -140,9 +140,6 @@ struct SyncedLyricsView: View {
         identity = hasher.finalize()
     }
 
-    /// The line being sung at `time` (nil before the first).
-    func currentLine(at time: TimeInterval) -> Int? { LRC.currentIndex(starts: starts, at: time + Self.lead) }
-
     var body: some View {
         LyricsStack(lines: lines, identity: identity, current: clock.current,
                     playback: playback, fontSize: fontSize, anchor: anchor, onSelect: onSelect)

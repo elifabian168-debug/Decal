@@ -67,10 +67,7 @@ final class NowPlayingWindowController {
         let window = NowPlayingWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.level = .statusBar // over the menu bar and the Dock
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = false
-        window.isReleasedWhenClosed = false
+        window.makeSeeThrough()
         window.animationBehavior = .none
         window.onClose = { [weak self] in self?.close() }
         window.onKey = { [weak center] code in
@@ -79,6 +76,7 @@ final class NowPlayingWindowController {
             case 49: center.playPause() // Space
             case 124: center.next()     // →
             case 123: center.previous() // ←
+            case 37: center.press(.like) // L
             default: return false
             }
             return true

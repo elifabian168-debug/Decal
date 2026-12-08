@@ -19,9 +19,11 @@ enum SpotifyError: Error, Equatable {
 }
 
 /// Talks to the Spotify Web API for one signed-in account: renews the access token when it runs out,
-/// and reads what is playing.
+/// reads what is playing, and puts songs in Liked Songs (or takes them out).
 actor SpotifyClient {
     static let playerEndpoint = URL(string: "https://api.spotify.com/v1/me/player?additional_types=episode")!
+    /// The user's library (Liked Songs, for tracks). Since February 2026 it takes Spotify URIs, up to 40 at once.
+    static let libraryEndpoint = URL(string: "https://api.spotify.com/v1/me/library")!
 
     private let transport: HTTPTransport
     private let vault: TokenVault
@@ -47,17 +49,53 @@ actor SpotifyClient {
         vault.delete()
     }
 
+    /// Whether the sign-in includes all of `scopes`.
+    func allows(_ scopes: [String]) -> Bool {
+        guard let granted = tokens?.scope.split(separator: " ").map(String.init) else { return false }
+        return scopes.allSatisfy(granted.contains)
+    }
+
     /// What is playing now. Throws a SpotifyError.
     func currentPlayback() async throws -> PlayerReply {
         var request = URLRequest(url: Self.playerEndpoint)
         request.timeoutInterval = 15
         let (data, response) = try await authorized(request)
+        try Self.check(response, data)
+        return response.statusCode == 200 ? Self.parse(data, fetchedAt: Date()) : .nothing // 202 or 204: nothing playing
+    }
+
+    /// Whether each of `uris` ("spotify:track:…") is in the user's library, in the same order. Throws a SpotifyError.
+    func areSaved(_ uris: [String]) async throws -> [Bool] {
+        let (data, response) = try await authorized(Self.libraryRequest("GET", uris, path: "contains"))
+        try Self.check(response, data)
+        return (try? JSONSerialization.jsonObject(with: data)) as? [Bool] ?? []
+    }
+
+    /// Puts `uris` in the user's library (a song: in Liked Songs), or takes them out. Throws a SpotifyError.
+    func setSaved(_ uris: [String], _ saved: Bool) async throws {
+        let (data, response) = try await authorized(Self.libraryRequest(saved ? "PUT" : "DELETE", uris))
+        try Self.check(response, data)
+    }
+
+    private static func libraryRequest(_ method: String, _ uris: [String], path: String? = nil) -> URLRequest {
+        var parts = URLComponents(url: path.map { libraryEndpoint.appendingPathComponent($0) } ?? libraryEndpoint,
+                                  resolvingAgainstBaseURL: false)!
+        // As in Spotify's own examples: each URI's colons encoded (spotify%3Atrack%3A…), the commas between them not.
+        let plain = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        parts.percentEncodedQuery = "uris=" + uris.map { $0.addingPercentEncoding(withAllowedCharacters: plain) ?? $0 }.joined(separator: ",")
+        var request = URLRequest(url: parts.url!)
+        request.httpMethod = method
+        request.timeoutInterval = 15
+        return request
+    }
+
+    /// Throws the SpotifyError for an answer that isn't a success.
+    private static func check(_ response: HTTPURLResponse, _ data: Data) throws {
         switch response.statusCode {
-        case 200: return Self.parse(data, fetchedAt: Date())
-        case 202, 204: return .nothing
+        case 200..<300: return
         case 401: throw SpotifyError.signInEnded("Spotify didn't accept the sign-in. Sign in again.")
-        case 403: throw SpotifyError.forbidden(Self.errorMessage(data) ?? "")
-        case 429: throw SpotifyError.rateLimited(Self.retryAfter(response))
+        case 403: throw SpotifyError.forbidden(errorMessage(data) ?? "")
+        case 429: throw SpotifyError.rateLimited(retryAfter(response))
         default: throw SpotifyError.server(response.statusCode)
         }
     }

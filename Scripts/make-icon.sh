@@ -4,10 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [[ -z "${SDKROOT:-}" && "$(xcode-select -p 2>/dev/null)" == /Library/Developer/CommandLineTools* ]]; then
-    CLT_SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk
-    if [[ -d "$CLT_SDK" ]]; then export SDKROOT="$CLT_SDK"; fi
-fi
+source Scripts/toolchain.sh # a Swift toolchain that works on this Mac
 
 WORK="${DECAL_TEST_DIR:-$(mktemp -d)}"
 mkdir -p "$WORK/AppIcon.iconset"

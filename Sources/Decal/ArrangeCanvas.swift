@@ -84,8 +84,7 @@ struct CanvasToolbar: View {
             Button("Match Picture Shape") { perform(.matchShape) }.disabled(widget.imageFile == nil)
         }
         divider
-        button("rotate.left", "Rotate left", .rotate(-90))
-        button("rotate.right", "Rotate right", .rotate(90))
+        rotateButtons
         button("arrow.left.and.right.righttriangle.left.righttriangle.right", widget.mirrored ? "Unflip" : "Flip horizontally", .flip,
                enabled: widget.imageFile != nil && !animated)
         if removing {
@@ -97,10 +96,7 @@ struct CanvasToolbar: View {
                    enabled: widget.imageFile != nil && !animated && SubjectCutout.isSupported)
         }
         divider
-        button("square.3.layers.3d.top.filled", "Bring to front", .front)
-        button("square.3.layers.3d.bottom.filled", "Send to back", .back)
-        button("plus.square.on.square", "Duplicate", .duplicate)
-        button("trash", "Delete", .delete)
+        orderButtons
     }
 
     @ViewBuilder private var several: some View {
@@ -116,9 +112,18 @@ struct CanvasToolbar: View {
         }
         styleMenu
         divider
+        rotateButtons
+        divider
+        orderButtons
+    }
+
+    @ViewBuilder private var rotateButtons: some View {
         button("rotate.left", "Rotate left", .rotate(-90))
         button("rotate.right", "Rotate right", .rotate(90))
-        divider
+    }
+
+    /// Front, back, duplicate and delete: the end of the bar for one widget or several.
+    @ViewBuilder private var orderButtons: some View {
         button("square.3.layers.3d.top.filled", "Bring to front", .front)
         button("square.3.layers.3d.bottom.filled", "Send to back", .back)
         button("plus.square.on.square", "Duplicate", .duplicate)
@@ -833,12 +838,9 @@ final class ArrangeCanvas {
     init(screen: NSScreen, store: WidgetStore, manager: WidgetWindowManager) {
         window = CanvasWindow(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
                               backing: .buffered, defer: false)
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = false
+        window.makeSeeThrough()
         window.level = .floating
         window.hidesOnDeactivate = false
-        window.isReleasedWhenClosed = false
         window.canHide = false
         window.animationBehavior = .none
         window.acceptsMouseMovedEvents = true

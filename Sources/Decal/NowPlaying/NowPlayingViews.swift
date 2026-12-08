@@ -26,8 +26,8 @@ private struct CrossFade<Content: View>: View {
     }
 }
 
-/// The compact player on a Now Playing widget: big album art, the song, a progress bar, and back,
-/// play/pause and next buttons. While not connected it asks to connect Spotify instead.
+/// The compact player on a Now Playing widget: big album art, the song (with a heart, for Liked Songs), a progress
+/// bar, and back, play/pause and next buttons. While not connected it asks to connect Spotify instead.
 struct NowPlayingTile: View {
     @ObservedObject var center: NowPlayingCenter
     @ObservedObject var interaction: TileInteraction
@@ -51,13 +51,14 @@ struct NowPlayingTile: View {
         /// The progress bar, with the times under it when `times`; nil when there's no room (or no length).
         var progress: CGRect?
         var times: Bool
+        /// The row of buttons, and the heart at the end of the song's name (for a song that can be liked).
         var buttons: [PlayerButton: CGRect]
 
         /// The height of the bar's row, which takes clicks (the bar itself is thinner, in its middle).
         static let barArea: CGFloat = 10
         static let timesHeight: CGFloat = 16
 
-        init(size: CGSize, hasLength: Bool) {
+        init(size: CGSize, hasLength: Bool, likeable: Bool) {
             let w = size.width, h = size.height
             wide = w >= h * 1.35
             buttons = [:]
@@ -65,7 +66,7 @@ struct NowPlayingTile: View {
                 let span = min(width, height * 5.2)
                 let start = left + (width - span) / 2
                 var rects: [PlayerButton: CGRect] = [:]
-                for (index, button) in PlayerButton.allCases.enumerated() {
+                for (index, button) in PlayerButton.transport.enumerated() {
                     rects[button] = CGRect(x: start + span * CGFloat(index) / 3, y: top, width: span / 3, height: height)
                 }
                 return rects
@@ -92,6 +93,11 @@ struct NowPlayingTile: View {
                 text = CGRect(x: left, y: 0, width: width, height: max(0, bottom))
                 titleLines = text.height >= 54 ? 2 : 1
                 showsArtist = text.height >= 34
+                if likeable && width >= 110 && text.height >= 20 {
+                    // Level with the title's first line.
+                    buttons[.like] = CGRect(x: left + width - 26, y: -3, width: 26, height: 26)
+                    text.size.width -= 30
+                }
             } else {
                 // Square or tall: the art on top, as big as the room the rest leaves.
                 let hasRow = w >= 96 && h >= 120
@@ -105,6 +111,10 @@ struct NowPlayingTile: View {
                 art = CGRect(x: 0, y: 0, width: side, height: side)
                 var y = side + 8
                 text = CGRect(x: 0, y: y, width: w, height: textHeight)
+                if likeable && w >= 110 {
+                    buttons[.like] = CGRect(x: w - 22, y: y - 3, width: 22, height: 22)
+                    text.size.width -= 26
+                }
                 y += textHeight + 6
                 if hasLength {
                     progress = CGRect(x: 0, y: y, width: w, height: progressHeight)
@@ -166,7 +176,8 @@ struct NowPlayingTile: View {
         case .problem(let text):
             message("Spotify", text, symbol: "exclamationmark.triangle")
         case .nothingPlaying:
-            message("Nothing playing", "Shows up when Spotify plays.", symbol: "music.note")
+            // The last song, paused and ready to play again; or, with none yet, the same player waiting to start Spotify.
+            player(center.playback, size)
         }
     }
 
@@ -180,33 +191,36 @@ struct NowPlayingTile: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 
-    private func player(_ playback: Playback, _ size: CGSize) -> some View {
-        let layout = Layout(size: size, hasLength: playback.durationMs > 0)
+    /// The player: a song (playing or paused), or with `playback` nil the same look waiting for music, its
+    /// play button starting Spotify.
+    private func player(_ playback: Playback?, _ size: CGSize) -> some View {
+        let layout = Layout(size: size, hasLength: (playback?.durationMs ?? 0) > 0, likeable: center.canLike)
         let note = center.controlNote ?? (center.status == .offline ? "Offline" : nil)
+        let byline = playback?.artist ?? "Press play to start Spotify"
         return ZStack(alignment: .topLeading) {
             // A new song's art and name fade in over the last.
-            CrossFade(key: center.artwork.map { ObjectIdentifier($0) }) {
-                ArtworkView(image: center.artwork, kind: playback.kind, ink: ink)
+            CrossFade(key: playback == nil ? nil : center.artwork.map { ObjectIdentifier($0) }) {
+                ArtworkView(image: playback == nil ? nil : center.artwork, kind: playback?.kind, ink: ink)
             }
             .frame(width: layout.art.width, height: layout.art.height)
             .clipShape(RoundedRectangle(cornerRadius: max(6, min(cornerRadius - 6, layout.art.width * 0.12)), style: .continuous))
             .offset(x: layout.art.minX, y: layout.art.minY)
-            CrossFade(key: playback.id ?? playback.title) {
+            CrossFade(key: playback.map { $0.id ?? $0.title } ?? "waiting") {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(playback.title)
+                    Text(playback?.title ?? "Not playing")
                         .font(.system(size: layout.wide ? 15 : 13, weight: .semibold))
                         .lineLimit(layout.titleLines)
                     if let note = note {
                         Text(note).font(.system(size: 11, weight: .medium)).opacity(0.85).lineLimit(2)
-                    } else if layout.showsArtist && !playback.artist.isEmpty {
-                        Text(playback.artist).font(.system(size: layout.wide ? 13 : 11)).opacity(0.72).lineLimit(1)
+                    } else if layout.showsArtist && !byline.isEmpty {
+                        Text(byline).font(.system(size: layout.wide ? 13 : 11)).opacity(0.72).lineLimit(1)
                     }
                 }
                 .frame(width: layout.text.width, height: layout.text.height, alignment: .topLeading)
             }
             .frame(width: layout.text.width, height: layout.text.height, alignment: .topLeading)
             .offset(x: layout.text.minX, y: layout.text.minY)
-            if let progress = layout.progress {
+            if let progress = layout.progress, let playback = playback {
                 ProgressRow(playback: playback, ink: ink, showsTimes: layout.times, thickness: 4,
                             barArea: Layout.barArea, timeSize: 10, scrub: interaction.scrub, tick: 1, paused: !interaction.visible)
                     .frame(width: progress.width, height: progress.height, alignment: .top)
@@ -215,11 +229,14 @@ struct NowPlayingTile: View {
             ForEach(PlayerButton.allCases, id: \.self) { button in
                 if let rect = layout.buttons[button] {
                     let pressed = interaction.pressed == button
-                    Image(systemName: button.symbol(playing: playback.isPlaying))
-                        .font(.system(size: rect.height * (button == .playPause ? 0.62 : 0.48), weight: .semibold))
+                    // Waiting for music, only play means anything (back and next are faint).
+                    let faint = playback == nil && button != .playPause
+                    Image(systemName: center.symbol(for: button))
+                        .font(.system(size: rect.height * (button == .previous || button == .next ? 0.48 : 0.62), weight: .semibold))
+                        .modifier(HeartChange(liked: button == .like ? center.liked : nil))
                         .frame(width: rect.width, height: rect.height)
                         .scaleEffect(pressed ? 0.8 : 1)
-                        .opacity(center.canControl ? (pressed ? 0.5 : 0.95) : 0.35)
+                        .opacity(faint ? 0.3 : pressed ? 0.5 : 0.95)
                         .animation(.easeOut(duration: 0.12), value: pressed)
                         .offset(x: rect.minX, y: rect.minY)
                 }
@@ -227,6 +244,22 @@ struct NowPlayingTile: View {
         }
         .foregroundStyle(ink)
         .frame(width: size.width, height: size.height, alignment: .topLeading)
+    }
+}
+
+/// The heart filling or emptying: the symbol morphs (macOS 14 and later; before that it simply changes).
+private struct HeartChange: ViewModifier {
+    /// The heart's state; nil for the other buttons.
+    var liked: Bool?
+
+    func body(content: Content) -> some View {
+        if #available(macOS 14.0, *), liked != nil {
+            content
+                .contentTransition(.symbolEffect(.replace))
+                .animation(.spring(response: 0.3, dampingFraction: 0.6), value: liked)
+        } else {
+            content
+        }
     }
 }
 
@@ -271,13 +304,17 @@ struct NowPlayingFullView: View {
         /// Where the line being sung sits in the lyrics, as a fraction of their height: level with the art's middle.
         var lyricsAnchor: CGFloat
         var withLyrics: Bool
+        /// Whether the heart shows, at the end of the title's line.
+        var likeable: Bool
 
         static let artGap: CGFloat = 26
         static let infoHeight: CGFloat = 196
         static let barArea: CGFloat = 18
+        static let heartSide: CGFloat = 44
 
-        init(size: CGSize, withLyrics: Bool) {
+        init(size: CGSize, withLyrics: Bool, likeable: Bool) {
             self.withLyrics = withLyrics
+            self.likeable = likeable
             let margin = max(40, size.width * 0.05)
             let gap = max(56, size.width * 0.055)
             let side = withLyrics
@@ -295,8 +332,15 @@ struct NowPlayingFullView: View {
             lyricsAnchor = lyricsHeight > 0 ? min(max((art.midY - lyricsTop) / lyricsHeight, 0.2), 0.6) : 0.42
         }
 
-        /// The title, with the artist and album on one line under it.
-        var text: CGRect { CGRect(x: info.minX, y: info.minY, width: info.width, height: 58) }
+        /// The title, with the artist and album on one line under it, leaving the heart room. Centered (no lyrics),
+        /// the same room is left on the other side too, so the title stays in the middle.
+        var text: CGRect {
+            let room = likeable ? Self.heartSide + 8 : 0
+            let before = withLyrics ? 0 : room
+            return CGRect(x: info.minX + before, y: info.minY, width: max(0, info.width - room - before), height: 58)
+        }
+        /// The heart, level with the title.
+        var heart: CGRect { CGRect(x: info.maxX - Self.heartSide, y: info.minY - 4, width: Self.heartSide, height: Self.heartSide) }
         /// The progress bar's row (it takes clicks and drags), with the times under it.
         var progress: CGRect { CGRect(x: info.minX, y: info.minY + 72, width: info.width, height: 38) }
         var controls: CGRect {
@@ -304,8 +348,9 @@ struct NowPlayingFullView: View {
             return CGRect(x: info.midX - width / 2, y: info.minY + 118, width: width, height: 56)
         }
         func button(_ button: PlayerButton) -> CGRect {
-            let index = CGFloat(PlayerButton.allCases.firstIndex(of: button) ?? 0)
-            return CGRect(x: controls.minX + controls.width * index / 3, y: controls.minY, width: controls.width / 3, height: controls.height)
+            guard let index = PlayerButton.transport.firstIndex(of: button) else { return heart }
+            return CGRect(x: controls.minX + controls.width * CGFloat(index) / 3, y: controls.minY,
+                          width: controls.width / 3, height: controls.height)
         }
         /// A note, only when there's something to say (offline, or a button couldn't do its job).
         var status: CGRect { CGRect(x: info.minX, y: info.minY + 176, width: info.width, height: 20) }
@@ -326,7 +371,7 @@ struct NowPlayingFullView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let layout = Layout(size: geo.size, withLyrics: presenter.showsLyrics)
+            let layout = Layout(size: geo.size, withLyrics: presenter.showsLyrics, likeable: center.canLike)
             let artFrame = presenter.expanded ? layout.art : presenter.startFrame
             let paused = center.playback?.isPlaying == false
             ZStack(alignment: .topLeading) {
@@ -473,22 +518,35 @@ struct NowPlayingFullView: View {
                     .offset(x: layout.progress.minX, y: layout.progress.minY)
             }
             HStack(spacing: 0) {
-                ForEach(PlayerButton.allCases, id: \.self) { button in
-                    Button { press(button) } label: {
-                        Image(systemName: button.symbol(playing: playback.isPlaying))
+                ForEach(PlayerButton.transport, id: \.self) { button in
+                    Button { center.press(button) } label: {
+                        Image(systemName: center.symbol(for: button))
                             .font(.system(size: button == .playPause ? 38 : 26, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: layout.controls.width / 3, height: layout.controls.height)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(PressStyle())
-                    .opacity(center.canControl ? 1 : 0.4)
-                    .help(center.canControl ? button.label(playing: playback.isPlaying) : PlayerCommandFailure.notRunning.message)
-                    .accessibilityLabel(button.label(playing: playback.isPlaying))
+                    .help(center.canControl ? center.label(for: button) : "\(center.label(for: button)) (opens Spotify)")
+                    .accessibilityLabel(center.label(for: button))
                 }
             }
             .frame(width: layout.controls.width, height: layout.controls.height)
             .offset(x: layout.controls.minX, y: layout.controls.minY)
+            if layout.likeable {
+                Button { center.press(.like) } label: {
+                    Image(systemName: center.symbol(for: .like))
+                        .font(.system(size: 26, weight: .semibold))
+                        .modifier(HeartChange(liked: center.liked))
+                        .foregroundStyle(.white)
+                        .frame(width: layout.heart.width, height: layout.heart.height)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PressStyle())
+                .help(center.label(for: .like))
+                .accessibilityLabel(center.label(for: .like))
+                .offset(x: layout.heart.minX, y: layout.heart.minY)
+            }
             // The play/pause button already says which; a line appears only when there's more to say.
             if let note = center.controlNote ?? (center.status == .offline ? "Offline: showing where Spotify last was" : nil) {
                 HStack(spacing: 6) {
@@ -513,16 +571,8 @@ struct NowPlayingFullView: View {
         }
     }
 
-    private func press(_ button: PlayerButton) {
-        switch button {
-        case .previous: center.previous()
-        case .playPause: center.playPause()
-        case .next: center.next()
-        }
-    }
-
     private var closeHint: some View {
-        Text("Space to play or pause  ·  ← → to skip  ·  Esc to close")
+        Text("Space to play or pause  ·  ← → to skip  ·  L to like  ·  Esc to close")
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(.white.opacity(0.5))
             .lineLimit(1)

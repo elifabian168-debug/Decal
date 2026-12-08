@@ -45,8 +45,9 @@ Everything is free; there is nothing to unlock.
 ### Placing widgets: on the desktop
 
 Where a widget goes and how big it is are set right on the desktop. In the Studio, **Adjust on Desktop** (or ⌘E,
-the menu-bar menu, or right-click a widget) dims the screen and lifts every widget onto an editing canvas, like Canva.
-The Studio steps aside while you arrange and comes back when you're done.
+the menu-bar menu, or right-click a widget) hides the other apps' windows, so you see your real desktop, and lifts every
+widget onto an editing canvas, like Canva. The Studio steps aside while you arrange; when you're done, the apps come
+back as they were (the app you were using in front, and apps you had hidden still hidden).
 
 - Click a widget to select it. Shift-click adds or removes one; drag across empty space to select several.
 - Drag to move (several at once if several are selected). Shift keeps a move straight.
@@ -89,12 +90,20 @@ the wallpaper you had.
 - **Show on: All desktops / Only this desktop** (in Name and Wallpaper). A layout for "only this desktop" belongs to
   the desktop (Space) showing when you choose it. Going to that desktop puts it on, with its wallpaper; going to a
   desktop without a layout of its own brings back the layout for all desktops, and puts that layout's wallpaper on the
-  desktop you arrive at (macOS keeps a wallpaper per desktop). Full-screen apps are ignored. With "Displays have
-  separate Spaces", each display's desktops count separately. If a desktop is deleted, its layout goes back to all
-  desktops; a desktop on a display that is only unplugged keeps its layout.
-- Decal recognizes desktops by the ID macOS keeps for each, read (never written) from the Dock's own list in
-  `com.apple.spaces`, and reacts when macOS announces a desktop change; it uses no private window-server calls. If
-  that list can't be read, Decal asks once on each desktop after a restart which layout goes there.
+  desktop you arrive at, a moment after you get there (macOS keeps a wallpaper per desktop, and only lets an app set the
+  wallpaper of the desktop showing). Full-screen apps are ignored. With "Displays have separate Spaces", the display
+  with the pointer decides. If a desktop is deleted, its layout goes back to all desktops.
+- How Decal tells desktops apart: it puts a tiny invisible window (a "mark") on each desktop it sees; a window stays on
+  its desktop, and macOS says whether it's on the one showing. Decal looks a few times a second (that costs next to
+  nothing). It uses no private window-server calls. (Earlier versions read the Dock's own list of desktops, in
+  `com.apple.spaces`; on macOS 27 that list doesn't follow desktop switches, which is why "All desktops" stopped
+  reaching other desktops.) Marks don't survive quitting Decal: after a restart, a desktop with a layout of its own is
+  recognized by that layout's wallpaper, and Decal asks once only for a layout with no wallpaper of its own.
+- Don't assign Decal to a desktop in the Dock (its icon shows while the Studio is open: Options › Assign To). macOS
+  then puts every new Decal window on that desktop, so marks can't be made on the others: Decal shows the layout for
+  all desktops there, and Only This Desktop explains this instead of working. Choose Options › Assign To › None. (Until
+  0.8.1 an assignment made Decal create a new mark several times a second on any other desktop, keeping the window
+  server busy: that was the CPU drain found on 2026-12-07.)
 - If you choose a picture or a color in System Settings while a layout is showing, that layout keeps it.
   Apple's moving (Aerial) and dynamic wallpapers are the exception: apps can't switch to them, so a layout paired
   with one leaves the wallpaper as it is.
@@ -110,7 +119,25 @@ the wallpaper you had.
 A Now Playing widget (New Widget › Now Playing) shows what Spotify is playing, in any of your Spotify apps or
 devices: big album art, title, artist, a progress bar with the time played and left, and back, play/pause and next
 buttons. Drag along the bar (or click it) to jump through the song. Back starts the song again, or goes to the one
-before in its first few seconds. The widget springs in when music starts and fades away when it stops.
+before in its first few seconds.
+
+The heart at the end of the song's name puts the song in your Liked Songs (filled), or takes it out again. It's on the
+widget, in the full view (where L does the same), in the widget's right-click menu and in VoiceOver's actions. Songs
+only: podcast episodes, ads and your own files have no heart. The heart fills in by itself for a song that's already
+liked (Decal asks Spotify when a song starts, every half minute while it plays, and when the full view opens).
+
+Liking goes through Spotify's servers (Spotify's Mac app has no command for it): `PUT` or `DELETE /v1/me/library`
+with the song's `spotify:track:` URI, and `GET /v1/me/library/contains` to read the heart, the endpoints Spotify
+moved to in February 2026. They need two more permissions than the rest of Decal, `user-library-read` and
+`user-library-modify`. A Spotify sign-in from before the heart doesn't have them, so the first time you press the
+heart, the Spotify sign-in page opens in your browser and asks you to allow them: choose Agree, and the song is liked.
+The widget keeps showing the music meanwhile. If you close that page by mistake, press the heart again.
+
+When nothing plays, the widget keeps showing the last song, paused, looking just as it does while playing (it's kept
+on disk, so it's there after a restart too); its play button starts the music again. With no song to show yet, it
+shows the same player waiting ("Not playing"): its play button starts Spotify playing, and a click on it opens
+Spotify. To have the widget leave the desktop while nothing plays instead (springing back in when music starts),
+turn off "When nothing plays, keep showing the last song" in its Spotify settings.
 
 Click the widget (away from its buttons) for the full view: the album art grows out of the widget, with a glow of
 its colors, over a background tinted from it, with the same buttons and bar, and time-synced lyrics from LRCLIB beside
@@ -118,16 +145,24 @@ it. The line being sung lights up word by word, and each new line glides smoothl
 brighter than those to come. Lyrics usually time only each line, so Decal shares a line's time out among its words by
 their length; lyrics that time each word are followed exactly. Click a line to jump to it. A song without lyrics gets
 the art alone in the middle, bigger, with "Lyrics not available" at the top for a few seconds. Paused, the art eases
-back a little. Space plays or pauses, → and ← skip, Esc or a click on the background closes it.
+back a little. Space plays or pauses, → and ← skip, L likes the song, Esc or a click on the background closes it.
 `decal://now-playing` opens the full view too (from Shortcuts, say).
 
 Skipping is smooth: the new song's name shows the moment the Spotify app on this Mac announces it, the old art stays
 until the new art has arrived and then fades into it (with the background colors and the lyrics), and Decal asks
 Spotify again every half second until its servers have caught up, instead of waiting for the next regular ask.
 
-The buttons work through the Spotify app on this Mac (it must be open; Decal never opens it). The first time,
-macOS asks whether Decal may control Spotify: choose Allow. Decal is signed only for this Mac, so after an update
-macOS may ask again. To change your answer later: System Settings › Privacy & Security › Automation.
+The buttons work through the Spotify app on this Mac. If it isn't open, pressing one opens it in the background and
+then does what was asked (play starts the music). The first time, macOS asks whether Decal may control Spotify:
+choose Allow. Decal is signed only for this Mac, so after an update macOS may ask again. To change your answer
+later: System Settings › Privacy & Security › Automation.
+
+Decal sends each command to the running Spotify app's process rather than asking macOS for "Spotify" by name.
+macOS can keep a record of a Spotify that quit before it finished starting (after an update, say), and then
+anything that asks for Spotify by name waits on that record forever, until the Mac restarts. If an answer still
+doesn't come within 8 seconds, the widget says "Spotify didn't answer", and the next press goes out on its own
+instead of waiting behind the stuck one. Decal logs what went wrong:
+`log show --last 1h --predicate 'subsystem == "dev.decal.Decal"'`.
 
 macOS doesn't let any app draw on the lock screen (Apple marks Live Activities and lock-screen widgets unavailable on
 the Mac), so this lives on the desktop, and in Decal's screen saver (below).
@@ -232,8 +267,9 @@ accepted), the scripts use the Command Line Tools instead.
 Scripts/build.sh             # builds build/Decal.app, with the screen saver inside
 Scripts/build.sh --install   # builds, copies to ~/Applications (removing the build copy), installs the screen saver, relaunches
 Scripts/build-saver.sh       # builds just the screen saver (build.sh and selftest.sh use it)
-Scripts/selftest.sh          # runs the automated checks (336, then 4 on the built screen saver) in a throwaway folder
+Scripts/selftest.sh          # runs the automated checks (390, then 4 on the built screen saver) in a throwaway folder
 Scripts/make-icon.sh         # regenerates Resources/AppIcon.icns (only if you change the icon)
+Scripts/toolchain.sh         # (used by the others) picks a Swift toolchain that works on this Mac
 ```
 
 The scripts call `swiftc` directly rather than `swift build`, and pin the macOS 26 SDK when only the
@@ -260,7 +296,8 @@ is tried only while a second display is connected.
 | The widget list from before layouts | `Backups/widgets-before-layouts.json` |
 | Copies of your pictures and wallpapers | `~/Library/Application Support/Decal/Images/` |
 | Settings (whether widgets are hidden, the displays seen lately) | `~/Library/Application Support/Decal/settings.json` |
-| Your Spotify app's Client ID (not a secret) | `~/Library/Application Support/Decal/spotify.json` |
+| Your Spotify app's Client ID (not a secret), and the widget's settings | `~/Library/Application Support/Decal/spotify.json` |
+| The last song and its art (shown while nothing plays; forgotten when you sign out) | `~/Library/Application Support/Decal/last-song.json`, `last-song-art.jpg` |
 | Lyrics already found | `~/Library/Application Support/Decal/LyricsCache/` |
 | The Spotify sign-in | your login keychain, as "Decal: Spotify sign-in" |
 | What's playing, for the screen saver (only while it shows) | `~/Library/Application Support/Decal/ScreenSaver/` |
@@ -282,7 +319,7 @@ screen saver.
 | `Store.swift` | Layouts and their widgets, undo and redo, saving, backups, wallpapers, Remove Background, alignment, templates |
 | `ImageLibrary.swift` | Picture copies, decoding them at the size they're shown, cutting out subjects, reading the clipboard |
 | `DesktopPicture.swift` | The wallpaper drawn as macOS draws it (for glass), and the Mac's widget style |
-| `Desktops.swift` | The Dock's list of desktops (read only), following desktop changes, and asking when it can't be read |
+| `Desktops.swift` | Telling desktops apart with invisible marker windows, following desktop switches, and finding a layout's desktop again after a restart (by its wallpaper, or by asking) |
 | `SystemWallpaper.swift` | What System Settings really chose (a color, a moving wallpaper), and Apple's color pictures |
 | `Networking.swift` | Sending web requests (replaced by a stand-in in the self-test) |
 | `Spotify/` | Signing in with PKCE and the local callback (`SpotifyAuth`), the keychain (`TokenVault`), what's playing (`SpotifyClient`), the buttons (`SpotifyRemote`, Apple Events to the Spotify app) |
@@ -291,6 +328,7 @@ screen saver.
 | `Shared/` | Compiled into the app and the screen saver: the song (`Playback`), LRC with word timings, the art's colors, word-by-word lyrics (`KaraokeLyrics`), the progress bar and art, and the snapshot the two pass |
 | `Sources/Saver/` | The screen saver: its view as macOS makes it, reading Decal's snapshot, and the clock-and-player screen |
 | `Tests/SaverLoad/` | Loads the built screen saver bundle the way macOS does, in a fresh process |
+| `Tests/Shared/` | The PASS/FAIL helpers both test programs use |
 | `LiveText.swift` | Filling in live words such as `{time}`, and the battery level |
 | `TextOverlayView.swift` | Drawing a widget's text, sized to fit |
 | `ActionRunner.swift` | Performs a click action |
@@ -299,7 +337,7 @@ screen saver.
 | `ArrangeCanvas.swift` | The full-screen editing canvas: selection, move, resize, rotate, keyboard, cursors, the buttons over the selection |
 | `ArrangeChrome.swift` | Handle positions, and the layers that draw outlines, handles, guides and readouts |
 | `SnapEngine.swift` | Pure geometry: what a dragged widget lines up with, and the guides to show |
-| `Geometry.swift` | A turned rectangle, and the arithmetic of dragging a handle |
+| `Geometry.swift` | A turned rectangle, the arithmetic of dragging a handle, and which screen (or canvas) a rectangle is mostly on |
 | `StudioView.swift` | The Studio window (SwiftUI): widget list, layouts, editors |
 | `AppDelegate.swift` | App start-up, menu-bar item, menus, Launch at Login |
 
@@ -316,11 +354,17 @@ killall NotificationCenter
 
 ## Known limits
 
+- Since macOS 27, six self-test checks fail: the simulated clicks on the full view's buttons, its lyrics and
+  background, and the buttons over a selected widget while arranging. The same simulated clicks work on SwiftUI
+  buttons in a test window of their own, and those checks passed on macOS 26, so it may be the test or a change in
+  macOS 27; real clicks there haven't been checked yet.
+
 - Checked only by automated checks and test renders, not yet by eye or with a real mouse: the glass on the real
   desktop (in particular that the wallpaper slice lines up with the wallpaper around it), switching the real
   wallpaper (the self-test uses pretend ones), the buttons over the selection, and the Photos picker.
 - Now Playing: signed in for real (2026-11-23); the buttons, the bar and the full view's controls are checked by the
-  self-test against stand-ins, not yet pressed for real. After each Decal update macOS asks once whether Decal may use
+  self-test against stand-ins, not yet pressed for real. The heart is checked against a stand-in for Spotify's library
+  endpoints; it hasn't been pressed against the real Spotify yet. After each Decal update macOS asks once whether Decal may use
   its keychain item (Decal is signed only for this Mac, so each build looks new): choose Always Allow. The buttons
   need the Spotify app open on this Mac; whether they also steer music playing on another device (your phone) depends
   on the Spotify app passing them on.

@@ -135,14 +135,16 @@ enum SystemWallpaper {
     }
 
     /// A small solid PNG of a color, for a color picked with the color picker.
-    static func solidPNG(_ rgb: [Double]) -> Data? {
+    static func solidPNG(_ rgb: [Double]) -> Data? { solidImage(rgb, side: 16)?.pngData }
+
+    /// A square of one color (red, green and blue from 0 to 1), `side` pixels across.
+    static func solidImage(_ rgb: [Double], side: Int) -> CGImage? {
         guard rgb.count >= 3,
-              let context = CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 0,
+              let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         context.setFillColor(CGColor(srgbRed: rgb[0], green: rgb[1], blue: rgb[2], alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
-        guard let image = context.makeImage() else { return nil }
-        return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+        context.fill(CGRect(x: 0, y: 0, width: side, height: side))
+        return context.makeImage()
     }
 }

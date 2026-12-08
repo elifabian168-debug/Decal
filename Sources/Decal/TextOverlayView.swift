@@ -1,5 +1,4 @@
 import AppKit
-import CoreText
 
 /// Draws a widget's words, over its picture or on their own. It never takes clicks; the widget does.
 final class TextOverlayView: NSView {

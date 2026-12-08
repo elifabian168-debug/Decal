@@ -4,11 +4,46 @@ import UniformTypeIdentifiers
 
 private let photoTrouble = "It may still be downloading from iCloud. Open it in Photos once, then try again."
 
-/// Loads a photo chosen in the system photo picker and hands its data over on the main thread.
-private func loadPhoto(_ item: PhotosPickerItem, _ done: @escaping (Data?) -> Void) {
-    Task {
-        let data = try? await item.loadTransferable(type: Data.self)
-        await MainActor.run { done(data) }
+extension View {
+    /// Once a photo is picked into `selection` (by the system photo picker), loads it and hands its data to `use`
+    /// on the main thread (nil if it couldn't be loaded). `selection` is cleared first, so the same photo can be
+    /// picked again later.
+    fileprivate func loadingPickedPhoto(_ selection: Binding<PhotosPickerItem?>, then use: @escaping (Data?) -> Void) -> some View {
+        onChange(of: selection.wrappedValue) { item in
+            guard let item = item else { return }
+            Task {
+                let data = try? await item.loadTransferable(type: Data.self)
+                await MainActor.run {
+                    selection.wrappedValue = nil
+                    use(data)
+                }
+            }
+        }
+    }
+
+    /// The alert for a photo that couldn't be loaded.
+    fileprivate func photoTroubleAlert(isPresented: Binding<Bool>) -> some View {
+        alert("Couldn't load that photo", isPresented: isPresented) {
+            Button("OK") {}
+        } message: {
+            Text(photoTrouble)
+        }
+    }
+
+    /// A "That didn't work" alert showing `problem`, while there is one.
+    fileprivate func problemAlert(_ problem: Binding<String?>) -> some View {
+        alert("That didn't work", isPresented: problem.isPresent()) {
+            Button("OK") {}
+        } message: {
+            Text(problem.wrappedValue ?? "")
+        }
+    }
+}
+
+extension Binding {
+    /// True while the optional holds something; setting it to false empties it. For sheets and alerts.
+    fileprivate func isPresent<Wrapped>() -> Binding<Bool> where Value == Wrapped? {
+        Binding<Bool>(get: { wrappedValue != nil }, set: { if !$0 { wrappedValue = nil } })
     }
 }
 
@@ -24,19 +59,11 @@ private struct PhotoLibraryButton: View {
 
     var body: some View {
         PhotosPicker(selection: $item, matching: .images) { Text(title) }
-            .onChange(of: item) { picked in
-                guard let picked = picked else { return }
-                loadPhoto(picked) { data in
-                    item = nil // so the same photo can be chosen again later
-                    if let data = data, onPick(data) { return }
-                    failed = true
-                }
+            .loadingPickedPhoto($item) { data in
+                if let data = data, onPick(data) { return }
+                failed = true
             }
-            .alert("Couldn't load that photo", isPresented: $failed) {
-                Button("OK") {}
-            } message: {
-                Text(photoTrouble)
-            }
+            .photoTroubleAlert(isPresented: $failed)
     }
 }
 
@@ -134,20 +161,12 @@ struct StudioView: View {
         }
         .frame(minWidth: 760, minHeight: 560)
         .photosPicker(isPresented: $choosingPhoto, selection: $photo, matching: .images)
-        .onChange(of: photo) { item in
-            guard let item = item else { return }
-            loadPhoto(item) { data in
-                photo = nil
-                if let data = data, store.addWidget(imageData: data) != nil { return }
-                photoFailed = true
-            }
+        .loadingPickedPhoto($photo) { data in
+            if let data = data, store.addWidget(imageData: data) != nil { return }
+            photoFailed = true
         }
-        .alert("Couldn't load that photo", isPresented: $photoFailed) {
-            Button("OK") {}
-        } message: {
-            Text(photoTrouble)
-        }
-        .sheet(isPresented: Binding(get: { store.editingLayout != nil }, set: { if !$0 { store.editingLayout = nil } })) {
+        .photoTroubleAlert(isPresented: $photoFailed)
+        .sheet(isPresented: $store.editingLayout.isPresent()) {
             if let id = store.editingLayout { LayoutEditor(store: store, layoutID: id) }
         }
     }
@@ -388,14 +407,10 @@ struct LayoutEditor: View {
     }
 
     private var showOnCaption: String {
-        guard let layout = layout, layout.showOn.isOneDesktop else {
-            return "Shows on every desktop that has no layout of its own, with its wallpaper put on each desktop as you arrive."
+        guard let layout = layout, layout.showOn == .oneDesktop else {
+            return "Shows on every desktop that has no layout of its own. Its wallpaper goes onto each desktop as you go to it."
         }
-        guard case .oneDesktop(let desktop?) = layout.showOn else {
-            return "Decal can't read macOS's list of desktops, so after a restart it asks once on each desktop which layout goes there."
-        }
-        let place = store.desktops.label(for: desktop) ?? "a desktop on a display that isn't connected"
-        return "Shows only on \(place). Going there puts this layout and its wallpaper on; other desktops get the layout for all desktops."
+        return "Shows only on the desktop where you chose this. Going there puts this layout and its wallpaper on; other desktops get the layout for all desktops."
     }
 
     /// "Black", or the picture's name.
@@ -415,7 +430,7 @@ struct LayoutEditor: View {
                 .onSubmit { store.renameLayout(layoutID, to: name) }
             Text("Show on").font(.headline)
             Picker("Show on", selection: Binding(
-                get: { layout?.showOn.isOneDesktop ?? false },
+                get: { layout?.showOn == .oneDesktop },
                 set: { onlyHere in
                     if onlyHere {
                         problem = store.showOnlyOnDesktopShowing(layoutID, screen: NSApp.keyWindow?.screen ?? NSScreen.main)
@@ -430,6 +445,10 @@ struct LayoutEditor: View {
             .labelsHidden()
             .fixedSize()
             Text(showOnCaption).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if store.desktops.assignedInDock() {
+                Label(DesktopTracker.dockAssignmentAdvice, systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
             Text("Wallpaper").font(.headline)
             HStack(alignment: .top, spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -481,19 +500,11 @@ struct LayoutEditor: View {
             store.syncWallpaper() // pick up a wallpaper just chosen in System Settings
         }
         .photosPicker(isPresented: $choosingPhoto, selection: $photo, matching: .images)
-        .onChange(of: photo) { item in
-            guard let item = item else { return }
-            loadPhoto(item) { data in
-                photo = nil
-                if let data = data, store.setWallpaper(data: data, for: layoutID) { return }
-                problem = photoTrouble
-            }
+        .loadingPickedPhoto($photo) { data in
+            if let data = data, store.setWallpaper(data: data, for: layoutID) { return }
+            problem = photoTrouble
         }
-        .alert("That didn't work", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
-            Button("OK") {}
-        } message: {
-            Text(problem ?? "")
-        }
+        .problemAlert($problem)
     }
 }
 
@@ -549,6 +560,8 @@ struct SpotifySettings: View {
                 .labelsHidden()
                 .font(.system(.body, design: .monospaced))
         }
+        Toggle("When nothing plays, keep showing the last song", isOn: $center.keepsLastSong)
+            .help("Paused, with its play button starting Spotify again (opening the app if needed). Off: the widget leaves the desktop until music plays.")
         Picker("Redirect URI", selection: $center.returnAddress) {
             Text(SpotifyAuth.dashboardRedirectURI).tag(NowPlayingCenter.ReturnAddress.loopback)
             Text(SpotifyAuth.appLinkRedirectURI).tag(NowPlayingCenter.ReturnAddress.appLink)
@@ -805,11 +818,7 @@ private struct WidgetEditor: View {
         } message: {
             Text("Undo brings it back. Your original image file isn't touched.")
         }
-        .alert("That didn't work", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
-            Button("OK") {}
-        } message: {
-            Text(problem ?? "")
-        }
+        .problemAlert($problem)
     }
 
     // MARK: Picture
@@ -932,21 +941,11 @@ private struct WidgetEditor: View {
             Text("Until you choose an action, clicking the widget opens this editor.")
                 .font(.caption).foregroundStyle(.secondary)
         case .app:
-            LabeledContent("App") {
-                HStack {
-                    Text(chosenItemName ?? "None chosen").foregroundStyle(chosenItemName == nil ? .secondary : .primary)
-                    Button("Choose App…") { chooseApp() }
-                }
-            }
+            chosenItem("App", button: "Choose App…", choose: chooseApp)
         case .url:
             TextField("Address", text: $widget.action.target, prompt: Text("claude.ai"))
         case .file:
-            LabeledContent("Item") {
-                HStack {
-                    Text(chosenItemName ?? "None chosen").foregroundStyle(chosenItemName == nil ? .secondary : .primary)
-                    Button("Choose…") { chooseFile() }
-                }
-            }
+            chosenItem("Item", button: "Choose…", choose: chooseFile)
         case .shortcut:
             TextField("Shortcut", text: $widget.action.target, prompt: Text("Its name in the Shortcuts app"))
         case .shell:
@@ -970,6 +969,16 @@ private struct WidgetEditor: View {
     private var chosenItemName: String? {
         let target = widget.action.target
         return target.isEmpty ? nil : FileManager.default.displayName(atPath: target)
+    }
+
+    /// The app or item a click opens, with a button to choose it.
+    private func chosenItem(_ title: String, button: String, choose: @escaping () -> Void) -> some View {
+        LabeledContent(title) {
+            HStack {
+                Text(chosenItemName ?? "None chosen").foregroundStyle(chosenItemName == nil ? .secondary : .primary)
+                Button(button, action: choose)
+            }
+        }
     }
 
     private func chooseApp() {

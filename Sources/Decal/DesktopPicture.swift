@@ -116,11 +116,7 @@ final class DesktopPicture {
 
     /// The backdrop of the screen showing most of `rect`, if its wallpaper is a still picture.
     func backdrop(for rect: CGRect) -> Backdrop? {
-        func shared(_ backdrop: Backdrop) -> CGFloat {
-            let overlap = backdrop.screenFrame.intersection(rect)
-            return overlap.isNull ? 0 : overlap.width * overlap.height
-        }
-        return backdrops.filter { shared($0) > 0 }.max { shared($0) < shared($1) }
+        backdrops.filter { $0.screenFrame.overlapArea(with: rect) > 0 }.mostOverlapping(rect) { $0.screenFrame }
     }
 
     /// While on, checks every few seconds whether the wallpaper or the widget style changed (macOS
@@ -170,7 +166,7 @@ final class DesktopPicture {
                 guard let choice = choice, choice.isColor else { return nil } // a moving wallpaper: nothing to copy
                 if let name = choice.colorName, let picture = SystemWallpaper.picture(forColor: name) {
                     url = picture
-                } else if let rgb = choice.colorComponents, let image = Self.solid(rgb) {
+                } else if let rgb = choice.colorComponents, let image = SystemWallpaper.solidImage(rgb, side: 4) { // any slice of it is that color
                     return Backdrop(image: image, screenFrame: screen.frame)
                 } else {
                     return nil
@@ -180,17 +176,6 @@ final class DesktopPicture {
             return Backdrop(image: image, screenFrame: screen.frame)
         }
         NotificationCenter.default.post(name: Self.didChange, object: self)
-    }
-
-    /// A small image of one color; any slice of it is that color.
-    private static func solid(_ rgb: [Double]) -> CGImage? {
-        guard rgb.count >= 3,
-              let context = CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        context.setFillColor(CGColor(srgbRed: rgb[0], green: rgb[1], blue: rgb[2], alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
-        return context.makeImage()
     }
 
     /// The wallpaper as macOS lays it on a screen of `size` points. Nil for anything that isn't a single

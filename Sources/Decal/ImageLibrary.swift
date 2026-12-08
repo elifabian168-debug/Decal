@@ -1,6 +1,5 @@
 import Accelerate
 import AppKit
-import CoreImage
 import ImageIO
 import UniformTypeIdentifiers
 import Vision
@@ -218,7 +217,7 @@ enum SubjectCutout {
         tighten(&alpha, width: width, height: height)
         guard let box = opaqueBounds(alpha, width: width, height: height),
               let lifted = compose(image, alpha: alpha, box: box),
-              let png = pngData(lifted) else { throw Failure.noSubject }
+              let png = lifted.pngData else { throw Failure.noSubject }
         let crop = CGRect(x: CGFloat(box.minX) / CGFloat(width), y: CGFloat(height - box.maxY) / CGFloat(height),
                           width: CGFloat(box.width) / CGFloat(width), height: CGFloat(box.height) / CGFloat(height))
         return Result(png: png, crop: crop, subjects: found.allInstances.count)
@@ -340,10 +339,22 @@ enum SubjectCutout {
         return context.makeImage()
     }
 
-    private static func pngData(_ image: CGImage) -> Data? {
+}
+
+extension NSImage {
+    /// The picture as JPEG data, at `quality` from 0 to 1.
+    func jpegData(quality: Double) -> Data? {
+        guard let picture = cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        return NSBitmapImageRep(cgImage: picture).representation(using: .jpeg, properties: [.compressionFactor: quality])
+    }
+}
+
+extension CGImage {
+    /// The picture as PNG data.
+    var pngData: Data? {
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { return nil }
-        CGImageDestinationAddImage(destination, image, nil)
+        CGImageDestinationAddImage(destination, self, nil)
         return CGImageDestinationFinalize(destination) ? data as Data : nil
     }
 }

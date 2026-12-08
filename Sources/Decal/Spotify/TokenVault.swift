@@ -48,18 +48,3 @@ final class KeychainVault: TokenVault {
         SecItemDelete(query as CFDictionary)
     }
 }
-
-/// A vault that only lives in memory (for the self-test).
-final class MemoryVault: TokenVault {
-    var data: Data?
-
-    func load() -> Data? { data }
-
-    @discardableResult
-    func save(_ data: Data) -> Bool {
-        self.data = data
-        return true
-    }
-
-    func delete() { data = nil }
-}

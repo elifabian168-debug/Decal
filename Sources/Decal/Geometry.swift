@@ -120,3 +120,19 @@ extension Widget {
     /// The upright rectangle enclosing the widget as drawn, exact (not rounded to whole points).
     var boundingBox: CGRect { box.bounds }
 }
+
+extension CGRect {
+    /// How much of this rectangle `other` covers, in square points (0 when they don't meet).
+    func overlapArea(with other: CGRect) -> CGFloat {
+        let overlap = intersection(other)
+        return overlap.isNull ? 0 : overlap.width * overlap.height
+    }
+}
+
+extension Sequence {
+    /// The element whose frame covers the most of `rect` (the first such, on a tie). With none covering it at all,
+    /// that's simply the first element.
+    func mostOverlapping(_ rect: CGRect, frame: (Element) -> CGRect) -> Element? {
+        self.max { frame($0).overlapArea(with: rect) < frame($1).overlapArea(with: rect) }
+    }
+}
